@@ -1,0 +1,133 @@
+import { NativeModules } from 'react-native';
+import type { Appearance, Data } from '../domain/records';
+
+type PickerAppearance = Exclude<Appearance, 'system'>;
+
+const tables = [
+  'babies',
+  'events',
+  'measurements',
+  'plans',
+  'reminders',
+  'settings',
+] as const;
+type Table = (typeof tables)[number];
+
+type Change = { table: Table; id: string; value?: { id: string } };
+interface NativeData {
+  read(): Promise<string>;
+  applyChanges(changes: string): Promise<void>;
+  clear(): Promise<void>;
+  selectAvatarPhoto(): Promise<string | null>;
+  addReminderToCalendar(
+    title: string,
+    date: string,
+    minute: number,
+  ): Promise<boolean>;
+  selectDate(initial: string): Promise<string | null>;
+  selectTime(initial: number): Promise<number | null>;
+  setPickerAppearance?(appearance: PickerAppearance): void;
+  readLicenses(): Promise<string>;
+  replace(data: string): Promise<void>;
+  exportBackup(password: string): Promise<boolean | null>;
+  previewBackup(
+    password: string,
+  ): Promise<{ createdAt: number; data: string } | null>;
+}
+
+function module(): NativeData {
+  const native = NativeModules.GrowLocalData as NativeData | undefined;
+  if (!native) {
+    throw new Error('本机加密存储不可用');
+  }
+  return native;
+}
+
+export async function readData(): Promise<Data> {
+  return { reminders: [], ...JSON.parse(await module().read()) } as Data;
+}
+
+export async function persist(previous: Data, next: Data): Promise<void> {
+  const changes: Change[] = [];
+  for (const table of tables) {
+    if (previous[table] === next[table]) {
+      continue;
+    }
+    const originals = new Map(previous[table].map(row => [row.id, row]));
+    for (const row of next[table]) {
+      if (originals.get(row.id) !== row) {
+        changes.push({ table, id: row.id, value: row });
+      }
+      originals.delete(row.id);
+    }
+    for (const id of originals.keys()) {
+      changes.push({ table, id });
+    }
+  }
+  if (changes.length) {
+    await module().applyChanges(JSON.stringify(changes));
+  }
+}
+
+export async function clearData(): Promise<void> {
+  await module().clear();
+}
+
+interface BackupPreview {
+  data: Data;
+  createdAt: number;
+}
+
+export async function exportBackup(password: string): Promise<boolean | null> {
+  return module().exportBackup(password);
+}
+
+export async function previewBackup(
+  password: string,
+): Promise<BackupPreview | null> {
+  const result = await module().previewBackup(password);
+  if (!result) {
+    return null;
+  }
+  const data = { reminders: [], ...JSON.parse(result.data) } as Data;
+  if (!tables.every(table => Array.isArray(data[table]))) {
+    throw new Error('备份内容不完整');
+  }
+  data.settings = data.settings.map(settings => ({
+    ...settings, familyHost: undefined, familyGuest: undefined,
+  }));
+  return { createdAt: result.createdAt, data };
+}
+
+export async function restoreBackup(data: Data): Promise<void> {
+  await module().replace(JSON.stringify(data));
+}
+
+export async function selectDate(initial: string): Promise<string | null> {
+  return module().selectDate(initial);
+}
+
+export function setPickerAppearance(appearance: PickerAppearance) {
+  const native = NativeModules.GrowLocalData as NativeData | undefined;
+  native?.setPickerAppearance?.(appearance);
+}
+
+export async function selectAvatarPhoto(): Promise<string | null> {
+  return module().selectAvatarPhoto();
+}
+
+export async function addReminderToCalendar(
+  title: string,
+  date: string,
+  minute?: number,
+): Promise<boolean> {
+  return module().addReminderToCalendar(title, date, minute ?? -1);
+}
+
+export async function selectTime(initial: number): Promise<number | null> {
+  return module().selectTime(initial);
+}
+
+export async function readLicenses(): Promise<string> {
+  return module().readLicenses();
+}
