@@ -708,6 +708,7 @@ export function JoinedFamily({
 
   if (guest.status !== 'joined') {
     const removed = guest.status === 'removed';
+    const awaitingData = !!guest.awaitingInitialSync && !removed;
     const status = removed
       ? guest.removalReason === 'familyDeleted'
         ? '管理员已删除家庭组。已下载的记录保留在本机。'
@@ -716,15 +717,24 @@ export function JoinedFamily({
         : guest.removalReason === 'invitationUnavailable'
         ? familyInvitationUnavailable
         : '家庭同步权限已结束。'
+      : awaitingData
+      ? sync.error
+        ? '已加入家庭。首次同步未完成，可以重新尝试。'
+        : '正在获取共享档案和照护记录，本机旧记录可稍后合并。'
       : guest.joinToken
-      ? '请连接同一 Wi-Fi，并请管理员打开伴宝成长。'
+      ? sync.busy
+        ? '正在向管理员发送加入请求…'
+        : '请连接同一 Wi-Fi，并请管理员打开伴宝成长。'
       : '邀请已接受，等待管理员确认。';
     return (
       <Card tone="summary" glassTone="mint" style={styles.hubCard}>
-        <Words heading strong size={16}>{removed ? '家庭同步已结束' : '等待加入'}</Words>
+        <Words heading strong size={16}>
+          {removed ? '家庭同步已结束' : awaitingData ? '已加入 · 首次同步' : '等待加入'}
+        </Words>
         <Words muted size={13}>{status}</Words>
         <Button
-          label={removed ? '重新加入家庭组' : '重试连接'}
+          label={removed ? '重新加入家庭组' :
+            awaitingData ? (sync.busy ? '正在同步' : '重试同步') : '重试连接'}
           tone="primary"
           disabled={sync.busy}
           onPress={removed ? onJoin : syncNow}

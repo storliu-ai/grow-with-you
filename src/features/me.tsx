@@ -1,4 +1,4 @@
-import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import {
   ageLabel,
   dateKey,
@@ -52,6 +52,10 @@ export function MeView({
   onOpenPerKindPrecision,
   onOpenData,
   onOpenVersion,
+  familyDiagnosticsEnabled,
+  onTapVersionNumber,
+  onFamilyDiagnosticsLayout,
+  onOpenFamilyDiagnostics,
   onDismissFamilyNotice,
 }: {
   babies: Baby[];
@@ -80,10 +84,19 @@ export function MeView({
   onOpenPerKindPrecision: () => void;
   onOpenData: () => void;
   onOpenVersion: () => void;
+  familyDiagnosticsEnabled: boolean;
+  onTapVersionNumber: () => void;
+  onFamilyDiagnosticsLayout: () => void;
+  onOpenFamilyDiagnostics: () => void;
   onDismissFamilyNotice: () => void;
 }) {
   const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
   const appVersion = installedAppVersion();
+  const settingsRow = [
+    styles.settingsRow,
+    { minHeight: 64 + Math.max(0, fontScale - 1) * 72, borderTopColor: theme.line },
+  ];
   const pendingDepartures = settings.familyDepartures?.filter(item => !item.noticeDismissed).length ?? 0;
   const currentAppearance: Appearance = settings.appearance ?? 'system';
 
@@ -653,13 +666,7 @@ export function MeView({
       </Pressable>
 
       <Card style={styles.settingsListCard}>
-        <View
-          style={[
-            styles.groupRow,
-            styles.groupRowBorder,
-            { borderBottomColor: theme.line },
-          ]}
-        >
+        <View style={[settingsRow, styles.settingsFirstRow]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="按类别设置时间精度"
@@ -725,7 +732,7 @@ export function MeView({
           accessibilityRole="button"
           onPress={onOpenData}
           style={({ pressed }) => [
-            styles.groupRow,
+            settingsRow,
             { opacity: pressed ? 0.72 : 1 },
           ]}
         >
@@ -742,20 +749,41 @@ export function MeView({
           </Words>
         </Pressable>
         {!!appVersion && (
+          <View style={settingsRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="版本信息"
+              onPress={onOpenVersion}
+              style={layout.grow}
+            >
+              <Words strong size={settingsTitleSize}>版本信息</Words>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="版本号"
+              accessibilityHint={appVersion.version}
+              onPress={onTapVersionNumber}
+              hitSlop={10}
+            >
+              <Words muted size={13}>v{appVersion.version}</Words>
+            </Pressable>
+          </View>
+        )}
+        {familyDiagnosticsEnabled && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="版本信息"
-            accessibilityHint={appVersion.version}
-            onPress={onOpenVersion}
+            accessibilityLabel="家庭网络日志"
+            onPress={onOpenFamilyDiagnostics}
+            onLayout={onFamilyDiagnosticsLayout}
             style={({ pressed }) => [
-              styles.groupRow,
-              { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.line, opacity: pressed ? 0.72 : 1 },
+              settingsRow,
+              { opacity: pressed ? 0.72 : 1 },
             ]}
           >
             <View style={layout.grow}>
-              <Words strong size={settingsTitleSize}>版本信息</Words>
+              <Words strong size={settingsTitleSize}>家庭网络日志</Words>
             </View>
-            <Words muted size={13}>v{appVersion.version}</Words>
+            <Words muted size={12}>记录中</Words>
             <Words muted size={17}>›</Words>
           </Pressable>
         )}
@@ -949,15 +977,16 @@ const styles = StyleSheet.create({
   },
   relationshipText: { flex: 1, minWidth: 0, gap: 1 },
   settingsListCard: { padding: 0, gap: 0, overflow: 'hidden' },
-  groupRow: {
+  settingsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingVertical: 8,
     gap: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  groupRowBorder: { borderBottomWidth: 1 },
+  settingsFirstRow: { borderTopColor: 'transparent' },
   precisionInline: { flexDirection: 'row', gap: 6 },
   precisionPill: {
     paddingHorizontal: 10,

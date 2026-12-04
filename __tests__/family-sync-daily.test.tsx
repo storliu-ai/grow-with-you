@@ -1,8 +1,10 @@
 import {
   AppState,
   DeviceEventEmitter,
+  Linking,
   Modal,
   NativeModules,
+  Text,
   TextInput,
 } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
@@ -22,7 +24,7 @@ import {
   offsetDate,
   type Data,
 } from '../src/domain/records';
-import { familyInvitationCode } from '../src/storage/family-peer';
+import { familyInvitationCode, familyInvitationLink } from '../src/storage/family-peer';
 import { Button, Words } from '../src/ui/components';
 
 jest.mock('react-native-safe-area-context', () => ({
@@ -213,7 +215,7 @@ test('day review aligns records and confirms or changes a whole-day choice', asy
   }
 });
 
-test('a member can confirm a new invitation and receive records before the inviter disconnects', async () => {
+test.each(['current', 'legacy'] as const)('a member can open an invitation and sync with a %s administrator', async administrator => {
   jest.useFakeTimers();
   const previousAppState = AppState.currentState;
   AppState.currentState = 'active';
@@ -224,6 +226,10 @@ test('a member can confirm a new invitation and receive records before the invit
     port: 39742,
     pin: 'a'.repeat(43),
   };
+  const discoveredAddress = '192.168.1.22';
+  const initialURL = jest.spyOn(Linking, 'getInitialURL').mockResolvedValue(
+    administrator === 'current' ? familyInvitationLink({ endpoint, token }) : null,
+  );
   let host: import('../src/domain/records').Data = {
     ...emptyData,
     babies: [
@@ -249,19 +255,28 @@ test('a member can confirm a new invitation and receive records before the invit
   };
   let online = true;
   const calls: string[] = [];
-  const request = jest.fn(async (_peer: string, raw: string) => {
-    const action = JSON.parse(raw).action;
+  let completePreview!: () => void;
+  let completeSync!: () => void;
+  const waitingForPreview = new Promise<void>(resolve => { completePreview = resolve; });
+  const waitingForSync = new Promise<void>(resolve => { completeSync = resolve; });
+  const request = jest.fn(async (peer: string, raw: string) => {
+    const message = JSON.parse(raw);
+    const { action } = message;
     calls.push(action);
     if (!online) throw new Error('邀请端已离线');
+    if (action === 'preview') await waitingForPreview;
+    else expect(JSON.parse(peer).address).toBe(discoveredAddress);
+    if (administrator === 'legacy') delete message.deferSnapshot;
+    if (administrator === 'current' && action === 'sync') await waitingForSync;
     const result = serveFamily(
       host,
-      JSON.parse(raw),
+      message,
       Date.now(),
       '192.168.1.21',
     );
     host = result.data;
-    if (action === 'join') online = false;
-    return JSON.stringify(result.response);
+    if (action === (administrator === 'legacy' ? 'join' : 'sync')) online = false;
+    return JSON.stringify({ ...result.response, peerAddress: discoveredAddress, peerPort: endpoint.port });
   });
   const applyChanges = jest.fn().mockResolvedValue(undefined);
   NativeModules.GrowLocalData = {
@@ -299,13 +314,20 @@ test('a member can confirm a new invitation and receive records before the invit
           .find(item => item.props.accessibilityLabel === label)!
           .props.onChangeText(value);
       });
-    await press('加入家庭组');
+    const shows = (label: string) =>
+      screen!.root
+        .findAllByType(Words)
+        .some(item => item.props.children === label);
+    if (administrator === 'legacy') {
+      await press('加入家庭组');
+      await type('家庭邀请码', familyInvitationCode({ endpoint, token }));
+    }
     const joinAction = () =>
       findPressable(screen!.root.findByType(Modal), '加入家庭组')!;
+    expect(shows('已识别邀请，正在查找家庭…')).toBe(true);
     expect(joinAction().props.disabled).toBe(true);
-    await type('家庭邀请码', familyInvitationCode({ endpoint, token }));
     await ReactTestRenderer.act(async () => {
-      await jest.advanceTimersByTimeAsync(400);
+      completePreview();
     });
     expect(calls).toEqual(['preview']);
     expect(host.settings[0].familyHost?.members).toHaveLength(0);
@@ -316,9 +338,18 @@ test('a member can confirm a new invitation and receive records before the invit
     await press('妈妈');
     await ReactTestRenderer.act(async () => joinAction().props.onPress());
     await ReactTestRenderer.act(async () => {
-      await jest.advanceTimersByTimeAsync(3001);
+      await jest.advanceTimersByTimeAsync(5);
     });
-    expect(calls).toEqual(['preview', 'join']);
+    if (administrator === 'current') {
+      expect(calls).toEqual(['preview', 'join', 'sync']);
+      expect(shows('已加入 · 首次同步')).toBe(true);
+      expect(host.settings[0].familyHost?.members[0]?.lastSync).toBeUndefined();
+      expect(applyChanges.mock.calls.flatMap(([raw]) => JSON.parse(raw)))
+        .not.toContainEqual(expect.objectContaining({ table: 'babies', id: 'baby' }));
+      await ReactTestRenderer.act(async () => { completeSync(); });
+    } else {
+      expect(calls).toEqual(['preview', 'join']);
+    }
     expect(host.settings[0].familyHost?.members).toMatchObject([
       { id: memberId, approved: true },
     ]);
@@ -333,10 +364,6 @@ test('a member can confirm a new invitation and receive records before the invit
         expect.objectContaining({ table: 'babies', id: 'baby' }),
       ]),
     );
-    const shows = (label: string) =>
-      screen!.root
-        .findAllByType(Words)
-        .some(item => item.props.children === label);
     expect(shows('爸爸')).toBe(true);
     expect(shows('妈妈')).toBe(true);
     expect(shows('同 Wi-Fi 自动同步')).toBe(true);
@@ -379,6 +406,7 @@ test('a member can confirm a new invitation and receive records before the invit
     await ReactTestRenderer.act(async () => screen?.unmount());
     delete NativeModules.GrowFamilyPeer;
     AppState.currentState = previousAppState;
+    initialURL.mockRestore();
     jest.useRealTimers();
   }
 });
@@ -819,6 +847,20 @@ test('dismissing an offline departure notice keeps delivery queued across restar
   } as import('../src/domain/records').Data;
   let online = false;
   const copyAppVersion = jest.fn().mockResolvedValue(undefined);
+  const report = [
+    '伴宝成长 v1.0.1-rc.5 (Build 7)',
+    '2026-12-04 21:20:01.000  管理员开始监听',
+    '2026-12-04 21:21:02.000 +08:00  TCP 连接失败 · 192.168.3.5:51420 → 192.168.3.34:39742 · 原因 等待超时',
+  ].join('\n');
+  let diagnosticsEnabled = false;
+  const setNetworkDiagnosticsEnabled = jest.fn(async (enabled: boolean) => {
+    diagnosticsEnabled = enabled;
+  });
+  const readNetworkDiagnostics = jest.fn().mockResolvedValue(report);
+  const copyNetworkDiagnostics = jest.fn().mockResolvedValue(undefined);
+  const clearNetworkDiagnostics = jest.fn(async () => {
+    readNetworkDiagnostics.mockResolvedValue('暂无家庭网络日志。');
+  });
   NativeModules.GrowLocalData = {
     appVersion: '1.0.1-rc.5',
     appBuild: 7,
@@ -837,6 +879,11 @@ test('dismissing an offline departure notice keeps delivery queued across restar
     },
   };
   NativeModules.GrowFamilyPeer = {
+    networkDiagnosticsEnabled: async () => diagnosticsEnabled,
+    setNetworkDiagnosticsEnabled,
+    readNetworkDiagnostics,
+    clearNetworkDiagnostics,
+    copyNetworkDiagnostics,
     start: jest.fn().mockResolvedValue(JSON.stringify(endpoint)),
     pause: jest.fn(),
     stop: jest.fn(),
@@ -882,7 +929,39 @@ test('dismissing an offline departure notice keeps delivery queued across restar
     await press('复制版本信息');
     expect(copyAppVersion).toHaveBeenCalledTimes(1);
     expect(findPressable(screen!.root.findByType(Modal), '已复制版本')).toBeDefined();
-    await press('知道了');
+    expect(findPressable(screen!.root, '家庭网络日志')).toBeUndefined();
+    await press('当前版本的版本号');
+    await press('当前版本的版本号');
+    expect(setNetworkDiagnosticsEnabled).not.toHaveBeenCalled();
+    await press('当前版本的版本号');
+    expect(setNetworkDiagnosticsEnabled).toHaveBeenCalledWith(true);
+    expect(screen!.root.findAllByType(Modal)).toHaveLength(0);
+    expect(readNetworkDiagnostics).not.toHaveBeenCalled();
+    await press('家庭网络日志');
+    expect(readNetworkDiagnostics).toHaveBeenCalledTimes(1);
+    const logText = screen!.root.findByType(Modal).findAllByType(Text)
+      .map(item => [item.props.children].flat().join(''));
+    expect(logText).toEqual(expect.arrayContaining([
+      '共 2 条记录 · 仅保存在本机',
+      '2026-12-04',
+      '21:20:01.000',
+      '21:21:02.000',
+      '+08:00',
+      '192.168.3.5:51420 → 192.168.3.34:39742 · 原因 等待超时',
+    ]));
+    expect(logText.indexOf('21:21:02.000')).toBeLessThan(logText.indexOf('21:20:01.000'));
+    await press('复制日志');
+    expect(copyNetworkDiagnostics).toHaveBeenCalledWith(report);
+    await press('清空日志');
+    expect(clearNetworkDiagnostics).toHaveBeenCalledTimes(1);
+    await press('复制日志');
+    expect(copyNetworkDiagnostics).toHaveBeenLastCalledWith('暂无家庭网络日志。');
+    await press('关闭');
+    expect(diagnosticsEnabled).toBe(true);
+    await press('家庭网络日志');
+    await press('关闭开发者模式');
+    expect(setNetworkDiagnosticsEnabled).toHaveBeenLastCalledWith(false);
+    expect(findPressable(screen!.root, '家庭网络日志')).toBeUndefined();
     await press('家庭组');
     await press('家庭设置');
     await press('退出家庭组');
@@ -902,6 +981,7 @@ test('dismissing an offline departure notice keeps delivery queued across restar
     screen = undefined;
     await launch();
     await press('我的');
+    expect(findPressable(screen!.root, '家庭网络日志')).toBeUndefined();
     expect(findPressable(screen!.root, '关闭家庭变更提示')).toBeUndefined();
     online = true;
     await ReactTestRenderer.act(async () => {

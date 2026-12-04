@@ -99,6 +99,7 @@ export type FamilyGuest = FamilyAccess & {
   status: 'pending' | 'joined' | 'removed';
   removalReason?: FamilyRevocation | 'invitationUnavailable';
   joinToken?: string;
+  awaitingInitialSync?: true;
   name: string;
   caregiverName: string;
   caregiverNamePending?: boolean;
@@ -121,6 +122,7 @@ export type FamilyRequest =
       member: FamilyAccess & { name: string };
       listener?: FamilyEndpoint;
       includeSnapshot?: boolean;
+      deferSnapshot?: true;
     }
   | {
       action: 'sync' | 'import';
@@ -132,7 +134,7 @@ export type FamilyRequest =
       newBabyIds?: string[];
     };
 export type FamilyResponse =
-  | { status: 'invalid' | 'pending' | 'ready' }
+  | { status: 'invalid' | 'pending' | 'ready' | 'accepted' }
   | { status: 'removed'; confirmDeparture?: true; reason?: FamilyRevocation }
   | {
       status: 'preview';
@@ -717,7 +719,9 @@ export function serveFamily(
         response: {
           status: 'preview',
           name: group.name,
-          babies: familySnapshot(data, group.babyIds).babies.map(babyName),
+          babies: data.babies
+            .filter(baby => group.babyIds.includes(baby.id))
+            .map(babyName),
           inviter: readCaregiverName(group.caregiverName),
           expiresAt: invite.expiry,
         },
@@ -738,10 +742,13 @@ export function serveFamily(
     const joinResponse = (
       approved: boolean,
       members: FamilyMember[],
-    ): FamilyResponse =>
-      approved && request.includeSnapshot === true
+    ): FamilyResponse => {
+      if (!approved) return { status: 'pending' };
+      if (request.deferSnapshot === true) return { status: 'accepted' };
+      return request.includeSnapshot === true
         ? joinedFamilyResponse(data, group, members, applicant.memberId)
         : { status: 'pending' };
+    };
     if (known && sameSecret(known.secret, applicant.secret))
       return { data, response: joinResponse(known.approved, host.members) };
     if (!validInvite || known) return { data, response: invalid };
@@ -755,7 +762,9 @@ export function serveFamily(
         approved,
         joinedAt: approved ? now : undefined,
         lastSync:
-          approved && request.includeSnapshot === true ? now : undefined,
+          approved && request.includeSnapshot === true && request.deferSnapshot !== true
+            ? now
+            : undefined,
         endpoint: memberEndpoint(request.listener, peerAddress),
       },
     ];
@@ -904,6 +913,7 @@ export function receiveFamily(
           ...localName,
           status: 'removed',
           pendingBabyIds: undefined,
+          awaitingInitialSync: undefined,
           removalReason:
             response.status === 'removed'
               ? readRevocation(response.reason)
@@ -915,9 +925,11 @@ export function receiveFamily(
         ? [leaveFamily(guest)]
         : [],
     );
-  if (response.status === 'pending')
+  if (response.status === 'pending' || response.status === 'accepted')
     return withFamilySettings(data, {
-      familyGuest: { ...guest, ...localName },
+      familyGuest: response.status === 'accepted'
+        ? { ...guest, ...localName, awaitingInitialSync: true }
+        : { ...guest, ...localName },
     });
   if (response.status !== 'joined') throw new Error('家庭同步失败，请重新尝试');
   const snapshot = response.data;
@@ -1023,6 +1035,7 @@ export function receiveFamily(
           )?.name !== localName.caregiverName,
         name: response.name,
         status: 'joined',
+        awaitingInitialSync: undefined,
         babyIds,
         pendingBabyIds: awaitingShare?.length ? awaitingShare : undefined,
         supportsSharedBabyCreation: response.supportsSharedBabyCreation === true,

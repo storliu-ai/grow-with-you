@@ -37,7 +37,7 @@ import {
 import type { Data, Settings } from '../domain/records';
 import {
   askFamily,
-  familyInvitationCode,
+  familyInvitationLink,
   familyInvitationInstructions,
   familyInvitationTitle,
   familyPeer,
@@ -50,7 +50,9 @@ type Commit = (
   after?: () => void,
   source?: FamilySaveSource,
 ) => Promise<void>;
-type InvitationInfo = Extract<FamilyResponse, { status: 'preview' }>;
+type InvitationInfo = Extract<FamilyResponse, { status: 'preview' }> & {
+  endpoint: FamilyEndpoint;
+};
 type MemberConnectionIssue = 'unreachable' | 'unconfirmed';
 export const familyInvitationUnavailable = '邀请码已失效，请联系管理员重新邀请';
 const BATCH_WINDOW = 3000;
@@ -125,11 +127,13 @@ export function useFamilySync(
       !inForeground()
     )
       return;
+    const firstJoin = guestQueued.current &&
+      readCurrent().settings[0]?.familyGuest?.status === 'pending';
     timer.current = setTimeout(() => {
       timer.current = undefined;
       flush.current();
-    }, BATCH_WINDOW);
-  }, []);
+    }, firstJoin ? 0 : BATCH_WINDOW);
+  }, [readCurrent]);
 
   const queueGuest = useCallback(
     (force = false) => {
@@ -249,6 +253,13 @@ export function useFamilySync(
           native.reply(event.id, JSON.stringify({ status: 'invalid' }));
           return;
         }
+        if (request.action === 'preview') {
+          const { response } = serveFamily(readCurrent(), request, Date.now());
+          native.reply(event.id, JSON.stringify(response));
+          if (response.status === 'preview')
+            setInviteActivity({ token: request.token, phase: 'preview' });
+          return;
+        }
         if (request?.action === 'refresh') {
           const data = readCurrent();
           const accepted = refreshFromAdministrator(data, request);
@@ -292,17 +303,15 @@ export function useFamilySync(
               typeof request === 'object' &&
               'member' in request &&
               request.member?.memberId &&
-              (result.status === 'joined' || result.status === 'pending')
+              (result.status === 'joined' || result.status === 'accepted' || result.status === 'pending')
             ) {
               reportMemberConnection(request.member.memberId);
             }
             native.reply(event.id, JSON.stringify(result));
-            if (request.action === 'preview' && result.status === 'preview')
-              setInviteActivity({ token: request.token, phase: 'preview' });
             if (
               request.action === 'join' &&
               memberAdded &&
-              result.status === 'joined'
+              (result.status === 'joined' || result.status === 'accepted')
             )
               setInviteActivity({
                 token: request.token,
@@ -452,7 +461,7 @@ export function useFamilySync(
         current.token !== invite.token
       )
         throw new Error('邀请码已失效，请重新生成');
-      const refreshedCode = familyInvitationCode({
+      const link = familyInvitationLink({
         endpoint,
         token: invite.token,
       });
@@ -461,7 +470,7 @@ export function useFamilySync(
         familyInvitationTitle(familyName),
         familyInvitationInstructions,
         '请连同一 Wi-Fi，邀请人保持在线。',
-        refreshedCode,
+        link,
       ].join('\n');
       if (target === 'copy') await native.copyInvitation(message);
       else if (targetId) await native.shareInvitationTo(message, targetId);
@@ -477,8 +486,8 @@ export function useFamilySync(
       const endpoint: FamilyEndpoint = JSON.parse(
         await native.startSharing(invite.expiry),
       );
-      const code = familyInvitationCode({ endpoint, token: invite.token });
-      return { token: invite.token, uri: await native.invitationQr(code) };
+      const link = familyInvitationLink({ endpoint, token: invite.token });
+      return { token: invite.token, uri: await native.invitationQr(link) };
     });
 
   const scanInvite = () =>
@@ -555,16 +564,20 @@ export function useFamilySync(
     }
   };
 
-  const inspectInvite = (invite: FamilyInvite) =>
-    run(async () => {
-      const response = await askFamily(invite.endpoint, {
-        action: 'preview',
-        token: invite.token,
-      });
-      if (response.status !== 'preview')
-        throw new Error(familyInvitationUnavailable);
-      return response;
+  const inspectInvite = async (invite: FamilyInvite): Promise<InvitationInfo> => {
+    const response = await askFamily(invite.endpoint, {
+      action: 'preview',
+      token: invite.token,
     });
+    if (response.status !== 'preview')
+      throw new Error(familyInvitationUnavailable);
+    return {
+      ...response,
+      endpoint: response.peerAddress && response.peerPort
+        ? { ...invite.endpoint, address: response.peerAddress, port: response.peerPort }
+        : invite.endpoint,
+    };
+  };
 
   const join = (
     invite: FamilyInvite,
@@ -584,7 +597,7 @@ export function useFamilySync(
           throw new Error('请先退出当前家庭组');
         accepted = true;
         const next: FamilyGuest = {
-          endpoint: invite.endpoint,
+          endpoint: info.endpoint,
           memberId,
           secret,
           name: info.name,
@@ -651,11 +664,13 @@ export function useFamilySync(
               token: guestState.joinToken,
               member: { ...member, name: activeGuest.caregiverName },
               listener,
+              // Older administrators ignore deferSnapshot and return the initial data here.
               includeSnapshot: true,
+              deferSnapshot: true,
             });
             if (joined.status !== 'invalid')
               guestState = { ...guestState, joinToken: undefined };
-            if (joined.status === 'joined' || joined.status === 'invalid')
+            if (joined.status === 'joined' || joined.status === 'accepted' || joined.status === 'invalid')
               response = joined;
             else if (joined.status !== 'pending')
               response = { status: 'removed' };
@@ -731,6 +746,8 @@ export function useFamilySync(
             return next;
           }, 'administrator');
           administratorOffline.current = false;
+          if (updatedStatus === 'pending' && received.status === 'accepted')
+            queueGuest(true);
           if (sendMergedChanges) queueGuest();
           if (remainingMerge) {
             setError('合并时档案或记录有更新，已保留在本机，请再次合并');
@@ -758,7 +775,8 @@ export function useFamilySync(
       const trigger = guestQueued.current;
       guestQueued.current = undefined;
       if (trigger && (trigger === 'online' || !administratorOffline.current)) {
-        sync(undefined, true);
+        const activeGuest = readCurrent().settings[0]?.familyGuest;
+        sync(undefined, activeGuest?.status !== 'pending');
         return;
       }
       const queued = [...membersQueued.current.values()];

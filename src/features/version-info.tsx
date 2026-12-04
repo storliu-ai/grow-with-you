@@ -15,7 +15,13 @@ import { Glyph } from '../ui/icons';
 
 const appIcon = require('../../android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png');
 
-export function VersionInfoDialog({ onClose }: { onClose: () => void }) {
+export function VersionInfoDialog({
+  onClose,
+  onTapVersionNumber,
+}: {
+  onClose: () => void;
+  onTapVersionNumber: () => void;
+}) {
   const theme = useTheme();
   const { width, fontScale } = useWindowDimensions();
   const version = installedAppVersion();
@@ -106,7 +112,13 @@ export function VersionInfoDialog({ onClose }: { onClose: () => void }) {
                 { backgroundColor: panel, borderColor: rule },
               ]}
             >
-              <View style={styles.row}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="当前版本的版本号"
+                accessibilityHint={version.version}
+                onPress={onTapVersionNumber}
+                style={styles.row}
+              >
                 <Words muted strong size={13}>
                   当前版本
                 </Words>
@@ -127,7 +139,7 @@ export function VersionInfoDialog({ onClose }: { onClose: () => void }) {
                     </View>
                   )}
                 </View>
-              </View>
+              </Pressable>
               <View style={[styles.row, styles.divider, { borderColor: rule }]}>
                 <Words muted strong size={13}>
                   数据隐私

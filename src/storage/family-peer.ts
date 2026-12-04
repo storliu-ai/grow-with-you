@@ -26,6 +26,11 @@ interface FamilyPeer {
   familyShareTargets(): Promise<FamilyShareDestinations>;
   openInvitationWeChat(): Promise<void>;
   copyInvitation(message: string): Promise<void>;
+  readNetworkDiagnostics?(): Promise<string>;
+  clearNetworkDiagnostics?(): Promise<void>;
+  networkDiagnosticsEnabled?(): Promise<boolean>;
+  setNetworkDiagnosticsEnabled?(enabled: boolean): Promise<void>;
+  copyNetworkDiagnostics?(message: string): Promise<void>;
   invitationWifi(): Promise<boolean>;
   invitationQr(code: string): Promise<string>;
   scanInvitation(): Promise<string | null>;
@@ -38,6 +43,7 @@ interface FamilyPeer {
     request: string,
     discoverPeer: boolean,
   ): Promise<string>;
+  preview?(endpoint: string, request: string): Promise<string>;
   reply(id: string, result: string): void;
 }
 
@@ -54,12 +60,54 @@ export async function loadFamilyShareTargets() {
   return requireFamilyPeer().familyShareTargets();
 }
 
-export const familyInvitationInstructions = '在「加入家庭组」粘贴整段邀请。';
+export async function readFamilyNetworkDiagnostics() {
+  const peer = requireFamilyPeer();
+  if (!peer.readNetworkDiagnostics) throw new Error('此版本不支持家庭网络日志');
+  return peer.readNetworkDiagnostics();
+}
+
+export async function clearFamilyNetworkDiagnostics() {
+  const peer = requireFamilyPeer();
+  if (!peer.clearNetworkDiagnostics) throw new Error('此版本不支持清空家庭网络日志');
+  await peer.clearNetworkDiagnostics();
+}
+
+export async function familyNetworkDiagnosticsEnabled() {
+  return (await familyPeer()?.networkDiagnosticsEnabled?.()) ?? false;
+}
+
+export async function setFamilyNetworkDiagnosticsEnabled(enabled: boolean) {
+  const peer = requireFamilyPeer();
+  if (!peer.setNetworkDiagnosticsEnabled) throw new Error('此版本不支持家庭网络日志');
+  await peer.setNetworkDiagnosticsEnabled(enabled);
+}
+
+export async function copyFamilyNetworkDiagnostics(message: string) {
+  const peer = requireFamilyPeer();
+  if (!peer.copyNetworkDiagnostics) throw new Error('此版本不支持复制家庭网络日志');
+  await peer.copyNetworkDiagnostics(message);
+}
+
+export const familyInvitationInstructions =
+  '打开邀请，或在伴宝成长的「加入家庭组」粘贴整段邀请。';
 export const familyInvitationTitle = (name?: string) =>
   name ? `伴宝成长 · 邀请加入「${name}」` : '伴宝成长 · 家庭邀请';
 
 export function familyInvitationCode({ endpoint, token }: FamilyInvite) {
   return `GW1:${endpoint.address}:${endpoint.port}:${endpoint.pin}:${token}`;
+}
+
+const invitationLinkPrefix = 'growwithyou://family/join?code=';
+
+export function familyInvitationLink(invite: FamilyInvite) {
+  return invitationLinkPrefix + familyInvitationCode(invite);
+}
+
+export function readFamilyInvitationLink(url: string): string | undefined {
+  if (!url.startsWith(invitationLinkPrefix)) return;
+  const code = url.slice(invitationLinkPrefix.length);
+  const invite = readFamilyInvitationCode(code);
+  if (invite && familyInvitationCode(invite) === code) return code;
 }
 
 export function readFamilyInvitationCode(
@@ -80,11 +128,11 @@ export async function askFamily(
   request: FamilyRequest,
   discoverPeer = true,
 ): Promise<FamilyResponse & { peerAddress?: string; peerPort?: number }> {
-  return JSON.parse(
-    await requireFamilyPeer().request(
-      JSON.stringify(endpoint),
-      JSON.stringify(request),
-      discoverPeer,
-    ),
-  ) as FamilyResponse & { peerAddress?: string; peerPort?: number };
+  const peer = requireFamilyPeer();
+  const address = JSON.stringify(endpoint);
+  const body = JSON.stringify(request);
+  const reply = request.action === 'preview' && discoverPeer && peer.preview
+    ? await peer.preview(address, body)
+    : await peer.request(address, body, discoverPeer);
+  return JSON.parse(reply) as FamilyResponse & { peerAddress?: string; peerPort?: number };
 }

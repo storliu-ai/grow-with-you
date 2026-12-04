@@ -1,5 +1,6 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import {
+  ActivityIndicator,
   AppState,
   DeviceEventEmitter,
   Image,
@@ -10,8 +11,6 @@ import {
 import {
   familyInviteAvailable,
   readCaregiverName,
-  type FamilyInvite,
-  type FamilyResponse,
 } from '../domain/family-sync';
 import { babyName, type Data } from '../domain/records';
 import {
@@ -537,67 +536,60 @@ export function FamilyInvitePanel({
 }
 
 export function JoinFamilyForm({
+  initialCode = '',
   sync,
   onJoined,
 }: {
+  initialCode?: string;
   sync: Controls;
   onJoined: () => void;
 }) {
   const theme = useTheme();
-  const [text, setText] = useState('');
-  const currentText = useRef('');
-  const previewTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [text, setText] = useState(initialCode);
   const [name, setName] = useState('');
-  const [confirmedInvite, setConfirmedInvite] = useState<{
+  const [attempt, setAttempt] = useState(0);
+  const [lookup, setLookup] = useState<{
     text: string;
-    info: Extract<FamilyResponse, { status: 'preview' }>;
-  }>();
-  const [invalid, setInvalid] = useState('');
-  const [connectionHelp, setConnectionHelp] = useState<{ wifi?: boolean }>();
-  const preview = confirmedInvite?.text === text ? confirmedInvite.info : undefined;
+    attempt: number;
+  } & (
+    | { info: Awaited<ReturnType<Controls['inspectInvite']>> }
+    | { error: string }
+  )>();
+  const invite = readFamilyInvitationCode(text);
+  const result = lookup?.text === text && lookup.attempt === attempt ? lookup : undefined;
+  const preview = result && 'info' in result ? result.info : undefined;
+  const lookupError = result && 'error' in result ? result.error : undefined;
+  const discovering = !!invite && !result;
   const seconds = useRemaining(preview?.expiresAt);
   const expired = !!preview?.expiresAt && seconds === 0;
 
   const editInvite = (value: string) => {
-    currentText.current = value;
     setText(value);
-    setInvalid('');
-    setConnectionHelp(undefined);
+    if (value === text) setAttempt(previous => previous + 1);
     sync.clearError();
   };
-  const inspect = async (invite: FamilyInvite, source: string) => {
-    const info = await sync.inspectInvite(invite);
-    if (currentText.current !== source) return;
-    if (info) {
-      setConfirmedInvite({ text: source, info });
-      setConnectionHelp(undefined);
-      return info;
-    }
-    const wifi = await sync.checkInviteWifi().catch(() => undefined);
-    if (currentText.current === source) setConnectionHelp({ wifi });
-  };
-  const inspectAfterEdit = useEffectEvent(inspect);
+  const inspect = useEffectEvent(sync.inspectInvite);
   useEffect(() => {
-    const invite = readFamilyInvitationCode(text);
-    if (!invite) return;
-    // Let the paste or edit finish before attempting a single read-only preview.
-    previewTimer.current = setTimeout(() => inspectAfterEdit(invite, text), 400);
-    return () => clearTimeout(previewTimer.current);
-  }, [text]);
+    const code = readFamilyInvitationCode(text);
+    if (!code) return;
+    let active = true;
+    inspect(code).then(
+      info => {
+        if (active) setLookup({ text, attempt, info });
+      },
+      failure => {
+        if (active) setLookup({
+          text,
+          attempt,
+          error: failure instanceof Error ? failure.message : '暂时无法查看邀请，请重试',
+        });
+      },
+    );
+    return () => { active = false; };
+  }, [text, attempt]);
 
   const joinFamily = async () => {
-    clearTimeout(previewTimer.current);
-    const invite = readFamilyInvitationCode(text);
-    if (!invite) {
-      setInvalid('请扫码或粘贴完整的家庭邀请码');
-      return;
-    }
-    const info = preview ?? (await inspect(invite, text));
-    if (
-      info &&
-      currentText.current === text &&
-      (await sync.join(invite, info, name))
-    )
+    if (invite && preview && !expired && await sync.join(invite, preview, name))
       onJoined();
   };
 
@@ -626,9 +618,6 @@ export function JoinFamilyForm({
             accessibilityLabel="扫家人的二维码"
             disabled={sync.busy}
             onPress={async () => {
-              clearTimeout(previewTimer.current);
-              setInvalid('');
-              setConnectionHelp(undefined);
               const code = await sync.scanInvite();
               if (code) editInvite(code);
             }}
@@ -646,6 +635,15 @@ export function JoinFamilyForm({
         </View>
       </Card>
 
+      {discovering && (
+        <Card tone="summary">
+          <View style={layout.row} accessibilityLiveRegion="polite">
+            <ActivityIndicator color={theme.green} />
+            <Words strong>已识别邀请，正在查找家庭…</Words>
+          </View>
+        </Card>
+      )}
+
       {preview && (
         <Card tone="summary">
           <Words heading strong size={19}>{preview.name}</Words>
@@ -659,17 +657,15 @@ export function JoinFamilyForm({
         </Card>
       )}
 
-      {!!(invalid || sync.error || expired) && (
+      {!!((text.trim() && !invite) || lookupError || sync.error || expired) && (
         <Card tone="cream">
           <Words strong color={theme.danger}>
-            {invalid || sync.error || '邀请已过期，请家人重新发一份。'}
+            {lookupError || sync.error || (expired
+              ? '邀请已过期，请家人重新发一份。'
+              : '未识别到家庭邀请，请扫描伴宝成长的邀请码或粘贴完整邀请。')}
           </Words>
-          {!!connectionHelp && !!sync.error && sync.error !== familyInvitationUnavailable && (
-            <Words size={13}>
-              {connectionHelp.wifi === false
-                ? '请连接家庭 Wi-Fi 后重试。'
-                : '请让邀请人打开「邀请家人」，再点「加入家庭组」重试。'}
-            </Words>
+          {!!lookupError && lookupError !== familyInvitationUnavailable && (
+            <Button label="重新查找家庭" onPress={() => setAttempt(previous => previous + 1)} />
           )}
         </Card>
       )}
@@ -686,7 +682,7 @@ export function JoinFamilyForm({
       <Button
         label="加入家庭组"
         tone="primary"
-        disabled={sync.busy || !text.trim() || !readCaregiverName(name) || expired}
+        disabled={sync.busy || !preview || !readCaregiverName(name) || expired}
         onPress={joinFamily}
       />
     </>

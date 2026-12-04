@@ -135,10 +135,10 @@ internal class FamilyInvitationShare(private val context: ReactApplicationContex
     }
   }
 
-  fun copy(message: String, promise: Promise) {
+  fun copy(message: String, promise: Promise, label: String? = null) {
     context.runOnUiQueueThread {
       try {
-        val clip = ClipData.newPlainText(context.getString(R.string.family_invite_title), message)
+        val clip = ClipData.newPlainText(label ?: context.getString(R.string.family_invite_title), message)
         if (Build.VERSION.SDK_INT >= 33) {
           clip.description.extras = PersistableBundle().apply {
             putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
@@ -147,7 +147,7 @@ internal class FamilyInvitationShare(private val context: ReactApplicationContex
         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
         promise.resolve(null)
       } catch (_: Exception) {
-        promise.reject("FAMILY_COPY", "暂时无法复制邀请，请重试")
+        promise.reject("FAMILY_COPY", "复制失败，请重试")
       }
     }
   }

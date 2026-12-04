@@ -4,6 +4,7 @@ import {
   BackHandler,
   Image,
   Keyboard,
+  Linking,
   NativeModules,
   Pressable,
   ScrollView,
@@ -62,6 +63,11 @@ import {
 } from './src/domain/child-checklist';
 import { mergeMatchingFamilyDays, withFamilySettings } from './src/domain/family-sync';
 import {
+  familyNetworkDiagnosticsEnabled,
+  readFamilyInvitationLink,
+  setFamilyNetworkDiagnosticsEnabled,
+} from './src/storage/family-peer';
+import {
   dateRangeLabel,
   eventInDateRange,
   type DateRange,
@@ -85,6 +91,7 @@ import {
 } from './src/features/forms';
 import { FamilyBabyEditor, FamilyGroupForm, MemberFamilySettings } from './src/features/family-group';
 import { FamilyMembers, FamilyTag, JoinedFamily } from './src/features/family-members';
+import { FamilyNetworkLogSheet } from './src/features/family-network-log';
 import { FamilyInvitePanel, JoinFamilyForm } from './src/features/family-invitation';
 import { FamilyDayReview } from './src/features/family-day-review';
 import {
@@ -211,7 +218,7 @@ type Dialog =
   | { type: 'babyGroupManager' }
   | { type: 'babyGroup'; initial?: BabyGroup }
   | { type: 'familyGroup'; page?: 'create' | 'invite' | 'shareInvite' | 'review' | 'settings'; reviewHistory?: boolean; addingBaby?: boolean }
-  | { type: 'joinFamily' }
+  | { type: 'joinFamily'; invitationCode?: string }
   | { type: 'batchEdit'; ids: string[] }
   | { type: 'quickFeed'; date: string; members?: Baby[] }
   | { type: 'milkSlots'; target: Target & { slot: number }; kind: MilkKind }
@@ -229,6 +236,7 @@ type Dialog =
   | { type: 'backup'; mode: 'export' | 'import' }
   | { type: 'dataManager' }
   | { type: 'versionInfo' }
+  | { type: 'familyNetworkLog' }
   | { type: 'history'; entries: CareEvent[] }
   | { type: 'gap'; date: string; start: number; end: number }
   | { type: 'reminder'; initial?: Reminder; recommendation?: ChecklistTemplate }
@@ -325,6 +333,10 @@ function Workspace() {
   const workspace = useRef<React.ElementRef<typeof SafeAreaView>>(null);
   const [recordPeriod, setRecordPeriod] = useState<RecordPeriod>('day');
   const [dialog, setDialog] = useState<Dialog>();
+  const [diagnosticsEnabled, setDiagnosticsEnabled] = useState(false);
+  const meScroll = useRef<ScrollView>(null);
+  const revealFamilyLog = useRef(false);
+  const versionTaps = useRef<{ count: number; lastTap: number; inDialog: boolean } | undefined>(undefined);
   const [editor, setEditor] = useState<Editor>();
   const drafts = useRef<Record<string, Editor>>({});
   const lastLightAppearance = useRef<Appearance>('system');
@@ -418,6 +430,43 @@ function Workspace() {
     [],
   );
 
+  useEffect(() => {
+    let active = true;
+    familyNetworkDiagnosticsEnabled().then(enabled => {
+      if (active) setDiagnosticsEnabled(enabled);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  const changeFamilyDiagnostics = async (enabled: boolean) => {
+    await setFamilyNetworkDiagnosticsEnabled(enabled);
+    revealFamilyLog.current = enabled;
+    setDiagnosticsEnabled(enabled);
+  };
+
+  const tapVersionNumber = async (inDialog: boolean) => {
+    if (diagnosticsEnabled && !inDialog) return;
+    const now = Date.now();
+    const previous = versionTaps.current;
+    const count = previous?.inDialog === inDialog && now - previous.lastTap <= 1200
+      ? previous.count + 1
+      : 1;
+    if (count < 3) {
+      versionTaps.current = { count, lastTap: now, inDialog };
+      return;
+    }
+    versionTaps.current = undefined;
+    try {
+      if (!diagnosticsEnabled) await changeFamilyDiagnostics(true);
+      if (inDialog) {
+        setDialog(active => active?.type === 'versionInfo' ? undefined : active);
+        requestAnimationFrame(() => meScroll.current?.scrollToEnd({ animated: true }));
+      }
+    } catch {
+      notify('无法开启家庭网络日志，请重试');
+    }
+  };
+
   const commit = useCallback(
     (
       update: (state: Data) => Data | Promise<Data>,
@@ -485,6 +534,21 @@ function Workspace() {
     familySync.clearError();
     setDialog({ type: 'joinFamily' });
   };
+  useEffect(() => {
+    let active = true;
+    const openInvitation = (url: string | null) => {
+      const invitationCode = url && readFamilyInvitationLink(url);
+      if (active && invitationCode) {
+        setDialog({ type: 'joinFamily', invitationCode });
+      }
+    };
+    const subscription = Linking.addEventListener('url', ({ url }) => openInvitation(url));
+    Promise.resolve(Linking.getInitialURL()).then(openInvitation).catch(() => {});
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
   const appearance: Appearance = settings.appearance ?? 'system';
   const pandaBamboo = appearance === 'pandaBamboo';
   const dark = appearance === 'dark' || (appearance === 'system' && systemDark);
@@ -2319,6 +2383,7 @@ function Workspace() {
         <Theme.Provider value={screenTheme}>
           <ScrollView
             key={tab === '记录' ? timelineScope : tab}
+            ref={tab === '我的' ? meScroll : undefined}
             contentOffset={tab === '记录' ? timelineOffset : undefined}
             onScroll={
               tab === '记录'
@@ -2843,6 +2908,14 @@ function Workspace() {
                 onOpenPerKindPrecision={() => setDialog({ type: 'precision' })}
                 onOpenData={() => setDialog({ type: 'dataManager' })}
                 onOpenVersion={() => setDialog({ type: 'versionInfo' })}
+                familyDiagnosticsEnabled={diagnosticsEnabled}
+                onTapVersionNumber={() => tapVersionNumber(false)}
+                onFamilyDiagnosticsLayout={() => {
+                  if (!revealFamilyLog.current) return;
+                  revealFamilyLog.current = false;
+                  meScroll.current?.scrollToEnd({ animated: true });
+                }}
+                onOpenFamilyDiagnostics={() => setDialog({ type: 'familyNetworkLog' })}
                 onDismissFamilyNotice={() => {
                   const shown = new Set(settings.familyDepartures);
                   commit(value => {
@@ -3655,7 +3728,12 @@ function Workspace() {
 
       {dialog?.type === 'joinFamily' && (
         <Sheet title="加入家庭组" compactHeader onClose={() => setDialog(undefined)}>
-          <JoinFamilyForm sync={familySync} onJoined={() => setDialog({ type: 'familyGroup' })} />
+          <JoinFamilyForm
+            key={dialog.invitationCode}
+            initialCode={dialog.invitationCode}
+            sync={familySync}
+            onJoined={() => setDialog({ type: 'familyGroup' })}
+          />
         </Sheet>
       )}
 
@@ -3798,7 +3876,17 @@ function Workspace() {
       )}
 
       {dialog?.type === 'versionInfo' && (
-        <VersionInfoDialog onClose={() => setDialog(undefined)} />
+        <VersionInfoDialog
+          onClose={() => setDialog(undefined)}
+          onTapVersionNumber={() => tapVersionNumber(true)}
+        />
+      )}
+
+      {dialog?.type === 'familyNetworkLog' && (
+        <FamilyNetworkLogSheet
+          onDismiss={() => setDialog(undefined)}
+          onDisable={() => changeFamilyDiagnostics(false)}
+        />
       )}
 
       {dialog?.type === 'dataManager' && (
