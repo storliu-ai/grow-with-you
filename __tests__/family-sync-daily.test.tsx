@@ -1,6 +1,7 @@
 import {
   AppState,
   DeviceEventEmitter,
+  Modal,
   NativeModules,
   TextInput,
 } from 'react-native';
@@ -19,7 +20,7 @@ import {
   offsetDate,
 } from '../src/domain/records';
 import { familyInvitationCode } from '../src/storage/family-peer';
-import { Button } from '../src/ui/components';
+import { Button, Words } from '../src/ui/components';
 
 jest.mock('react-native-safe-area-context', () => ({
   SafeAreaProvider: ({ children }: { children: import('react').ReactNode }) =>
@@ -48,6 +49,97 @@ function findPressable(
   );
 }
 
+test('day review aligns records and confirms or changes a whole-day choice', async () => {
+  const date = dateKey();
+  const sameDate = offsetDate(date, -1);
+  const feed = {
+    id: 'family-feed',
+    babyId: 'baby',
+    date,
+    kind: 'formula',
+    amount: 120,
+    minute: 555,
+    precision: 'minute',
+    source: 'actual',
+  } as const;
+  const diaper = { ...feed, id: 'family-diaper', kind: 'pee', amount: undefined, minute: 625 } as const;
+  const shared = { ...feed, id: 'family-wake', kind: 'wake', amount: undefined, minute: 680 } as const;
+  const incoming = { ...feed, id: 'member-feed', minute: 540, precision: 'hour', note: '喝完拍嗝' } as const;
+  const duplicate = { ...feed, id: 'family-yesterday', date: sameDate };
+  const applyChanges = jest.fn().mockResolvedValue(undefined);
+  NativeModules.GrowLocalData = {
+    read: jest.fn().mockResolvedValue(JSON.stringify({
+      ...emptyData,
+      babies: [{ id: 'baby', name: '小宝', nickname: '', birth: offsetDate(date, -30), sex: 'unknown' }],
+      events: [feed, diaper, shared, duplicate],
+      settings: [{
+        ...defaultSettings,
+        active: 'baby',
+        familyGroup: { name: '我的小窝', caregiverName: '妈妈', babyIds: ['baby'] },
+        familyHost: {
+          ...emptyFamilyHost,
+          dayImports: [{
+            id: 'first-import',
+            member: '爸爸',
+            mergedDays: 1,
+            days: [
+              { key: JSON.stringify(['baby', date]), babyId: 'baby', date, rows: [
+                { table: 'events', row: incoming },
+                { table: 'events', row: { ...shared, id: 'member-wake' } },
+              ] },
+              { key: JSON.stringify(['baby', sameDate]), babyId: 'baby', date: sameDate, rows: [
+                { table: 'events', row: { ...duplicate, id: 'member-yesterday' } },
+              ] },
+            ],
+          }],
+        },
+      }],
+    })),
+    applyChanges,
+  };
+  let screen: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await ReactTestRenderer.act(async () => { screen = ReactTestRenderer.create(<App />); });
+    const press = (label: string) =>
+      ReactTestRenderer.act(async () => {
+        await findPressable(screen!.root, label)!.props.onPress();
+      });
+    const shows = (text: string) =>
+      screen!.root.findAllByType(Words).some(item =>
+        [item.props.children].flat().join('').includes(text),
+      );
+    await press('我的');
+    await press('家庭组');
+    expect(shows('1 个日期待核对')).toBe(true);
+    await press('去核对');
+    expect(screen!.root.findByType(Modal).findAllByProps({ accessibilityRole: 'tablist' })).toHaveLength(0);
+    expect(shows('妈妈（家庭）')).toBe(true);
+    expect(shows('09:15')).toBe(true);
+    expect(shows('爸爸未记')).toBe(true);
+    expect(shows('相同记录 · 已合并')).toBe(false);
+    await press('展开 1 条已合并记录');
+    expect(shows('相同记录 · 已合并')).toBe(true);
+    await press('收起已合并记录');
+    expect(shows('相同记录 · 已合并')).toBe(false);
+    expect(shows('喝完拍嗝')).toBe(true);
+    await press('全用爸爸');
+    await press('确认所选（1 天）');
+    expect(shows('已采用')).toBe(true);
+    await press(`${date} 改选`);
+    await press('采用 妈妈（家庭）');
+    await press('确认所选（1 天）');
+    const saved = applyChanges.mock.calls.flatMap(([raw]) => JSON.parse(raw));
+    expect(saved.some(item => item.table === 'events' &&
+      ['family-yesterday', 'member-yesterday', 'family-wake', 'member-wake'].includes(item.id))).toBe(false);
+    expect(saved).toEqual(expect.arrayContaining([
+      expect.objectContaining({ table: 'events', value: expect.objectContaining({ id: 'member-feed' }) }),
+      expect.objectContaining({ table: 'events', value: expect.objectContaining({ id: 'family-diaper' }) }),
+    ]));
+  } finally {
+    await ReactTestRenderer.act(async () => screen?.unmount());
+  }
+});
+
 test('a member can confirm a new invitation and receive records before the inviter disconnects', async () => {
   jest.useFakeTimers();
   const previousAppState = AppState.currentState;
@@ -74,7 +166,7 @@ test('a member can confirm a new invitation and receive records before the invit
     settings: [
       {
         ...defaultSettings,
-        familyGroup: { name: '家', babyIds: ['baby'] },
+        familyGroup: { name: '家', caregiverName: '爸爸', babyIds: ['baby'] },
         familyHost: {
           ...emptyFamilyHost,
           invite: { token, expiry: Date.now() + 60_000, approveOnAccept: true },
@@ -135,12 +227,21 @@ test('a member can confirm a new invitation and receive records before the invit
           .props.onChangeText(value);
       });
     await press('加入家庭组');
+    const joinAction = () =>
+      findPressable(screen!.root.findByType(Modal), '加入家庭组')!;
+    expect(joinAction().props.disabled).toBe(true);
     await type('家庭邀请码', familyInvitationCode({ endpoint, token }));
-    await press('查看邀请');
+    await ReactTestRenderer.act(async () => {
+      await jest.advanceTimersByTimeAsync(400);
+    });
     expect(calls).toEqual(['preview']);
     expect(host.settings[0].familyHost?.members).toHaveLength(0);
-    await type('我在家庭里的称呼', '妈妈');
-    await press('同意加入');
+    expect(joinAction().props.disabled).toBe(true);
+    await press('自定义称呼');
+    await type('我在家庭里的称呼', '   ');
+    expect(joinAction().props.disabled).toBe(true);
+    await press('妈妈');
+    await ReactTestRenderer.act(async () => joinAction().props.onPress());
     await ReactTestRenderer.act(async () => {
       await jest.advanceTimersByTimeAsync(3001);
     });
@@ -159,6 +260,48 @@ test('a member can confirm a new invitation and receive records before the invit
         expect.objectContaining({ table: 'babies', id: 'baby' }),
       ]),
     );
+    const shows = (label: string) =>
+      screen!.root
+        .findAllByType(Words)
+        .some(item => item.props.children === label);
+    expect(shows('爸爸')).toBe(true);
+    expect(shows('妈妈')).toBe(true);
+    expect(shows('同 Wi-Fi 自动同步')).toBe(true);
+    expect(shows('局域网加密')).toBe(true);
+    expect(shows('家庭成员 · 2 位')).toBe(true);
+    expect(findPressable(screen!.root.findByType(Modal), '邀请家人')).toBeUndefined();
+    await press('修改称呼');
+    await type('我的称呼', '宝妈');
+    await press('保存称呼');
+    expect(shows('宝妈')).toBe(true);
+    expect(shows('有更改待同步，已保存在本机。')).toBe(true);
+    await press('家庭设置');
+    const settings = screen!.root.findByType(Modal);
+    await ReactTestRenderer.act(async () =>
+      findPressable(settings, '添加宝宝')!.props.onPress(),
+    );
+    await type('姓名', '米粒');
+    await type('出生日期', dateKey());
+    await press('保存档案');
+    expect(shows('等待共享')).toBe(true);
+    expect(shows('米粒')).toBe(true);
+    const saves = applyChanges.mock.calls.flatMap(([raw]) => JSON.parse(raw));
+    const added = saves.find(change => change.table === 'babies' && change.value?.name === '米粒');
+    expect(added).toBeDefined();
+    expect(saves.some(change =>
+      change.value?.familyGuest?.pendingBabyIds?.includes(added.id),
+    )).toBe(true);
+    expect(host.babies.some(baby => baby.id === added.id)).toBe(false);
+    await press('关闭');
+    expect(shows('1 位宝宝等待共享，档案已保存在本机。')).toBe(true);
+    online = true;
+    await press('立即同步');
+    expect(host.settings[0].familyHost?.members[0].name).toBe('宝妈');
+    expect(host.settings[0].familyGroup?.babyIds).toContain(added.id);
+    expect(shows('米粒')).toBe(true);
+    expect(shows('1 位宝宝等待共享，档案已保存在本机。')).toBe(false);
+    expect(shows('有更改待同步，已保存在本机。')).toBe(false);
+    expect(shows('家庭数据已同步')).toBe(true);
   } finally {
     await ReactTestRenderer.act(async () => screen?.unmount());
     delete NativeModules.GrowFamilyPeer;
@@ -167,7 +310,7 @@ test('a member can confirm a new invitation and receive records before the invit
   }
 });
 
-test('a day of baby care saves immediately, batches updates and catches up after an offline morning', async () => {
+test('daily care batches updates and catches up with an older administrator after an offline morning', async () => {
   jest.useFakeTimers();
   const previousAppState = AppState.currentState;
   AppState.currentState = 'active';
@@ -232,7 +375,9 @@ test('a day of baby care saves immediately, batches updates and catches up after
   );
   const local = receiveFamily(emptyData, guest, initial.response, Date.now());
   let available = true;
-  const request = jest.fn(async (_peer: string, raw: string) => {
+  const newAddress = '192.168.8.20';
+  let wifiChanged = false;
+  const request = jest.fn(async (_peer: string, raw: string, _discover: boolean) => {
     if (!available) throw new Error('管理员离线');
     const result = serveFamily(
       hostData,
@@ -241,11 +386,13 @@ test('a day of baby care saves immediately, batches updates and catches up after
       listener.address,
     );
     hostData = result.data;
-    return JSON.stringify({
-      ...result.response,
-      peerAddress: administrator.address,
-      peerPort: administrator.port,
-    });
+    const response = result.response;
+    return JSON.stringify(response.status === 'joined'
+      ? {
+        status: 'joined', name: response.name, data: response.data,
+        ...(wifiChanged && { peerAddress: newAddress, peerPort: administrator.port }),
+      }
+      : response);
   });
   const applyChanges = jest.fn().mockResolvedValue(undefined);
   NativeModules.GrowLocalData = {
@@ -325,18 +472,17 @@ test('a day of baby care saves immediately, batches updates and catches up after
     expect(hostData.events).toHaveLength(2);
 
     available = true;
+    wifiChanged = true;
     setTime(13, 55);
     const attemptsBeforeReturn = request.mock.calls.length;
     expect(attemptsBeforeReturn).toBe(3);
     await ReactTestRenderer.act(async () => {
-      DeviceEventEmitter.emit('growFamilyRequest', {
-        id: 'administrator-online',
-        body: JSON.stringify({ action: 'refresh', member }),
-        peerAddress: administrator.address,
-      });
+      DeviceEventEmitter.emit('growFamilyWifiAvailable');
     });
     await tick();
     expect(request.mock.calls).toHaveLength(attemptsBeforeReturn + 1);
+    expect(JSON.parse(request.mock.calls[attemptsBeforeReturn][0]).address).toBe(administrator.address);
+    expect(request.mock.calls[attemptsBeforeReturn][2]).toBe(true);
     expect(hostData.events).toHaveLength(11);
 
     const afternoon = [
@@ -353,6 +499,7 @@ test('a day of baby care saves immediately, batches updates and catches up after
       else await press(action);
       await tick();
     }
+    expect(JSON.parse(request.mock.calls[attemptsBeforeReturn + 1][0]).address).toBe(newAddress);
     expect(
       hostData.events.filter(event => event.kind === 'formula'),
     ).toHaveLength(7);
@@ -387,8 +534,16 @@ test('administrator saves wake members once, without discovery or echoing a comp
   AppState.currentState = 'active';
   const member = { memberId: 'm'.repeat(43), secret: 's'.repeat(43) };
   const address = { address: '192.168.1.21', port: 39742, pin: 'b'.repeat(43) };
+  const oldAddress = { ...address, address: '192.168.1.22' };
   const request = jest
     .fn()
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        status: 'ready',
+        peerAddress: address.address,
+        peerPort: address.port,
+      }),
+    )
     .mockResolvedValue(JSON.stringify({ status: 'ready' }));
   const reply = jest.fn();
   NativeModules.GrowLocalData = {
@@ -417,7 +572,7 @@ test('administrator saves wake members once, without discovery or echoing a comp
                   secret: member.secret,
                   name: '家人',
                   approved: true,
-                  endpoint: address,
+                  endpoint: oldAddress,
                 },
               ],
             },
@@ -450,7 +605,13 @@ test('administrator saves wake members once, without discovery or echoing a comp
         await findPressable(screen!.root, label)!.props.onPress();
       });
     await tick();
-    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls).toEqual([
+      [
+        JSON.stringify(oldAddress),
+        JSON.stringify({ action: 'refresh', member }),
+        true,
+      ],
+    ]);
     request.mockClear();
 
     await press('嘘嘘');
@@ -499,6 +660,171 @@ test('administrator saves wake members once, without discovery or echoing a comp
     await press('嘘嘘');
     await tick();
     expect(request).toHaveBeenCalledTimes(3);
+
+    request.mockRejectedValueOnce(new Error('连接超时'));
+    await press('便便');
+    await tick();
+    await press('我的');
+    await press('家庭组');
+    const shows = (label: string) =>
+      screen!.root
+        .findAllByType(Words)
+        .some(item => String(item.props.children).startsWith(label));
+    expect(shows('暂未连接')).toBe(true);
+    expect(findPressable(screen!.root, '管理 家人')).toBeDefined();
+    request.mockResolvedValueOnce(JSON.stringify({ status: 'invalid' }));
+    await press('发起家庭同步');
+    expect(shows('暂未收到成员设备确认')).toBe(true);
+    expect(shows('设备已响应 · 成员状态未确认')).toBe(true);
+    expect(findPressable(screen!.root, '管理 家人')).toBeDefined();
+    request.mockResolvedValueOnce(JSON.stringify({ status: 'ready' }));
+    await press('发起家庭同步');
+    expect(shows('有成员设备已收到同步请求')).toBe(true);
+    await ReactTestRenderer.act(async () => {
+      DeviceEventEmitter.emit('growFamilyRequest', {
+        id: 'member-left',
+        peerAddress: address.address,
+        body: JSON.stringify({ action: 'leave', member }),
+      });
+    });
+    expect(shows('家人已主动退出')).toBe(true);
+    expect(findPressable(screen!.root, '管理 家人')).toBeUndefined();
+  } finally {
+    await ReactTestRenderer.act(async () => screen?.unmount());
+    delete NativeModules.GrowFamilyPeer;
+    AppState.currentState = previousAppState;
+    jest.useRealTimers();
+  }
+});
+
+test('an offline departure survives restart and updates the administrator roster', async () => {
+  jest.useFakeTimers();
+  const previousAppState = AppState.currentState;
+  AppState.currentState = 'active';
+  const memberId = 'm'.repeat(43);
+  const secret = 's'.repeat(43);
+  const endpoint = {
+    address: '192.168.1.20',
+    port: 39742,
+    pin: 'a'.repeat(43),
+  };
+  const baby = {
+    id: 'baby',
+    name: '宝宝',
+    nickname: '',
+    sex: 'unknown' as const,
+    birth: dateKey(),
+    checklistAdded: true,
+  };
+  let deviceSettings = {
+    ...defaultSettings,
+    familyGuest: {
+      endpoint,
+      memberId,
+      secret,
+      name: '家',
+      caregiverName: '妈妈',
+      status: 'joined' as const,
+      babyIds: ['baby'],
+      revisions: {},
+      localBabyIds: [],
+    },
+  } as import('../src/domain/records').Settings;
+  let admin = {
+    ...emptyData,
+    babies: [baby],
+    settings: [
+      {
+        ...defaultSettings,
+        familyGroup: { name: '家', babyIds: [baby.id] },
+        familyHost: {
+          ...emptyFamilyHost,
+          members: [{ id: memberId, secret, name: '妈妈', approved: true }],
+        },
+      },
+    ],
+  } as import('../src/domain/records').Data;
+  let online = false;
+  const copyAppVersion = jest.fn().mockResolvedValue(undefined);
+  NativeModules.GrowLocalData = {
+    appVersion: '1.0.1-rc.5',
+    appBuild: 7,
+    copyAppVersion,
+    read: async () =>
+      JSON.stringify({
+        ...emptyData,
+        babies: [baby],
+        settings: [deviceSettings],
+      }),
+    applyChanges: async (raw: string) => {
+      const next = JSON.parse(raw).find(
+        (change: { table: string }) => change.table === 'settings',
+      );
+      if (next?.value) deviceSettings = next.value;
+    },
+  };
+  NativeModules.GrowFamilyPeer = {
+    start: jest.fn().mockResolvedValue(JSON.stringify(endpoint)),
+    pause: jest.fn(),
+    stop: jest.fn(),
+    stopSharing: jest.fn(),
+    reply: jest.fn(),
+    request: jest.fn(async (_: string, raw: string) => {
+      if (!online) throw new Error('offline');
+      const { data, response } = serveFamily(
+        admin,
+        JSON.parse(raw),
+        Date.now(),
+      );
+      admin = data;
+      return JSON.stringify(response);
+    }),
+  };
+  let screen: ReactTestRenderer.ReactTestRenderer | undefined;
+  const launch = () =>
+    ReactTestRenderer.act(async () => {
+      screen = ReactTestRenderer.create(<App />);
+    });
+  const press = (label: string) =>
+    ReactTestRenderer.act(async () => {
+      await findPressable(screen!.root, label)!.props.onPress();
+    });
+  try {
+    await launch();
+    await press('我的');
+    const words = screen!.root.findAllByType(Words);
+    const backup = words.find(
+      item => item.props.children === '加密备份、数据管理与隐私',
+    )!;
+    expect(words.find(item => item.props.children === '版本信息')?.props).toMatchObject({
+      size: backup.props.size,
+      strong: backup.props.strong,
+    });
+    await press('版本信息');
+    const aboutWords = screen!.root.findByType(Modal).findAllByType(Words)
+      .map(item => [item.props.children].flat().join(''));
+    expect(aboutWords).toEqual(expect.arrayContaining([
+      '伴宝成长', 'GroWithYou', 'v1.0.1-rc.5', '本地加密 · 局域网直连', '开源许可',
+    ]));
+    await press('复制版本信息');
+    expect(copyAppVersion).toHaveBeenCalledTimes(1);
+    expect(findPressable(screen!.root.findByType(Modal), '已复制版本')).toBeDefined();
+    await press('知道了');
+    await press('家庭组');
+    await press('家庭设置');
+    await press('退出家庭组');
+    await press('确认退出');
+    expect(deviceSettings.familyGuest).toBeUndefined();
+    expect(deviceSettings.familyDepartures).toMatchObject([
+      { action: 'leave', member: { memberId } },
+    ]);
+    expect(admin.settings[0].familyHost?.members).toHaveLength(1);
+    await ReactTestRenderer.act(async () => screen?.unmount());
+    screen = undefined;
+    online = true;
+    await launch();
+    expect(admin.settings[0].familyHost?.members).toEqual([]);
+    expect(deviceSettings.familyDepartures).toBeUndefined();
   } finally {
     await ReactTestRenderer.act(async () => screen?.unmount());
     delete NativeModules.GrowFamilyPeer;

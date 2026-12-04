@@ -1,6 +1,5 @@
 import { useState, type ComponentProps } from 'react';
 import {
-  DeviceEventEmitter,
   Image,
   Modal,
   NativeModules,
@@ -26,7 +25,7 @@ import {
   emptyFamilyHost,
 } from '../src/domain/family-sync';
 import { BabyAvatar } from '../src/features/baby-avatar';
-import { FamilyMembers } from '../src/features/family-members';
+import { FamilyInvitePanel } from '../src/features/family-invitation';
 import { EventForm, toDraft } from '../src/features/forms';
 import { BabyProfiles, LiveSleepBanner } from '../src/features/home';
 import { NightGlow } from '../src/features/night-sleep';
@@ -49,7 +48,6 @@ import {
   Words,
 } from '../src/ui/components';
 import { DaylightBackdrop } from '../src/ui/daylight-glass';
-import { NoticeContext } from '../src/ui/notice';
 
 jest.mock('react-native-safe-area-context', () => ({
   SafeAreaProvider: ({ children }: { children: import('react').ReactNode }) =>
@@ -83,78 +81,77 @@ function hasTabBar(root: ReactTestRenderer.ReactTestInstance) {
   return root.findAllByProps({ accessibilityRole: 'tablist' }).length > 0;
 }
 
-test('family invitation prompts after sharing and expires on schedule', async () => {
+test('invitation stays shareable after a member joins and hides sharing when unavailable', async () => {
   jest.useFakeTimers();
+  const originalFamilyPeer = NativeModules.GrowFamilyPeer;
+  NativeModules.GrowFamilyPeer = {
+    familyShareTargets: jest.fn().mockResolvedValue({
+      targets: [{ id: 'qa/Receiver', name: '微信', subtitle: '发给朋友' }],
+      canOpenWeChat: true,
+    }),
+  };
   let screen: ReactTestRenderer.ReactTestRenderer | undefined;
   try {
     const invite = { token: 'i'.repeat(43), expiry: Date.now() + 1000 };
-    const showNotice = jest.fn();
-    const controls: ComponentProps<typeof FamilyMembers>['sync'] = {
-      code: 'test invitation code',
-      busy: false,
-      error: '',
-      clearError: jest.fn(),
-      createInvite: jest.fn(),
-      shareInvite: jest.fn(),
-      changeMember: jest.fn(),
-      inspectInvite: jest.fn(),
-      join: jest.fn(),
-      sync: jest.fn(),
-      didSave: jest.fn(),
-      refreshMembers: jest.fn(),
-      closeMembership: jest.fn(),
-      resolve: jest.fn(),
+    const onShareOpen = jest.fn();
+    const onShareClose = jest.fn();
+    const controls: ComponentProps<typeof FamilyInvitePanel>['sync'] = {
+      busy: false, error: '', clearError: jest.fn(), createInvite: jest.fn(),
+      makeInviteQr: jest.fn().mockResolvedValue({ token: invite.token, uri: 'test-qr' }),
+      checkInviteWifi: jest.fn().mockResolvedValue(true),
+      inviteActivity: undefined, scanInvite: jest.fn(),
+      shareInvite: jest.fn().mockResolvedValue(true),
+      openInviteWeChat: jest.fn(),
+      copyInvite: jest.fn().mockResolvedValue(true),
+      renameCaregiver: jest.fn(), memberRefresh: undefined, memberConnectionIssues: new Map(), changeMember: jest.fn(),
+      inspectInvite: jest.fn(), join: jest.fn(), sync: jest.fn(), didSave: jest.fn(),
+      refreshMembers: jest.fn(), closeMembership: jest.fn(), deleteFamily: jest.fn(), resolve: jest.fn(),
+      dayImportResult: undefined, resolveDays: jest.fn(),
     };
-    const view = (familyHost: NonNullable<Settings['familyHost']>) => (
-      <NoticeContext.Provider value={showNotice}>
-        <FamilyMembers
-          data={{ ...emptyData, settings: [{ ...defaultSettings, familyHost }] }}
-          sync={controls}
-        />
-      </NoticeContext.Provider>
+    const view = (familyHost: NonNullable<Settings['familyHost']>, inviteActivity?: typeof controls.inviteActivity, shareOpen = false) => (
+      <FamilyInvitePanel data={{ ...emptyData, settings: [{ ...defaultSettings, familyHost }] }} sync={{ ...controls, inviteActivity }} shareOpen={shareOpen} onShareOpen={onShareOpen} onShareClose={onShareClose} />
     );
-    await ReactTestRenderer.act(async () => {
-      screen = ReactTestRenderer.create(view({ ...emptyFamilyHost, invite }));
+    await ReactTestRenderer.act(async () => { screen = ReactTestRenderer.create(view({ ...emptyFamilyHost, invite })); });
+    const hasText = (label: string) => screen!.root.findAllByType(Words).some(node => node.props.children === label);
+    const press = (label: string) => ReactTestRenderer.act(async () => {
+      await findPressable(screen!.root, label)!.props.onPress();
     });
-    const root = screen!.root;
-    const hasText = (label: string) =>
-      root.findAllByType(Words).some(node => node.props.children === label);
-    await ReactTestRenderer.act(async () => {
-      await findPressable(root, '分享邀请码')!.props.onPress();
-    });
-    expect(controls.shareInvite).toHaveBeenCalledTimes(1);
-    expect(showNotice).not.toHaveBeenCalled();
-    await ReactTestRenderer.act(async () => {
-      DeviceEventEmitter.emit('growFamilyInvitationShared');
-    });
-    expect(showNotice).toHaveBeenCalledWith(
-      '等待对方加入',
-      expect.stringContaining('保持 Wi-Fi 在线'),
-      [{ text: '关闭' }],
-    );
-
-    await ReactTestRenderer.act(async () => {
-      jest.advanceTimersByTime(1000);
-    });
-    expect(hasText('邀请码已过期，请重新生成。')).toBe(true);
-    expect(findPressable(root, '分享邀请码')).toBeUndefined();
-    await ReactTestRenderer.act(async () => {
-      DeviceEventEmitter.emit('growFamilyInvitationShared');
-    });
-    expect(showNotice).toHaveBeenCalledTimes(1);
-
-    await ReactTestRenderer.act(async () => {
-      screen!.update(view({
-        ...emptyFamilyHost,
-        members: [
-          { id: 'member', secret: 's'.repeat(43), name: '家人', approved: false },
-        ],
-      }));
-    });
-    expect(hasText('等待确认')).toBe(true);
-    expect(findPressable(root, '同意 家人 加入')).toBeDefined();
+    expect(hasText('等待对方加入')).toBe(true);
+    expect(screen!.root.findAllByType(Modal)).toHaveLength(0);
+    await press('分享');
+    expect(onShareOpen).toHaveBeenCalledTimes(1);
+    await ReactTestRenderer.act(async () => screen!.update(view({ ...emptyFamilyHost, invite }, undefined, true)));
+    expect(hasText('直接发给家人')).toBe(true);
+    expect(hasText('GW1:•••')).toBe(true);
+    await press('微信');
+    expect(controls.shareInvite).toHaveBeenCalledWith('qa/Receiver');
+    expect(onShareClose).toHaveBeenCalledTimes(1);
+    await press('更多应用');
+    expect(controls.shareInvite).toHaveBeenLastCalledWith(undefined);
+    await press('复制邀请口令');
+    expect(onShareClose).toHaveBeenCalledTimes(3);
+    await ReactTestRenderer.act(async () => screen!.update(view({ ...emptyFamilyHost, invite })));
+    expect(hasText('已复制邀请口令，去微信粘贴即可')).toBe(true);
+    await press('打开微信');
+    expect(controls.openInviteWeChat).toHaveBeenCalledTimes(1);
+    await ReactTestRenderer.act(async () => screen!.update(view({ ...emptyFamilyHost, invite }, { token: invite.token, phase: 'preview' })));
+    expect(hasText('家人已打开邀请')).toBe(true);
+    const joined = { token: invite.token, phase: 'joined', name: '奶奶' } as const;
+    await ReactTestRenderer.act(async () => screen!.update(view({ ...emptyFamilyHost, invite: { ...invite, acceptedCount: 1 } }, joined)));
+    expect(hasText('等待对方加入')).toBe(false);
+    expect(hasText('奶奶已加入家庭组')).toBe(true);
+    expect(findPressable(screen!.root, '分享')).toBeDefined();
+    await ReactTestRenderer.act(async () => screen!.update(view({ ...emptyFamilyHost, invite: { ...invite, acceptedCount: 10 } }, joined, true)));
+    expect(hasText('邀请码已失效')).toBe(true);
+    expect(findPressable(screen!.root, '复制邀请口令')).toBeUndefined();
+    expect(findPressable(screen!.root, '返回邀请页')).toBeDefined();
+    await ReactTestRenderer.act(async () => screen!.update(view({ ...emptyFamilyHost, invite })));
+    await ReactTestRenderer.act(async () => { jest.advanceTimersByTime(1000); });
+    expect(hasText('邀请码已失效')).toBe(true);
+    expect(findPressable(screen!.root, '复制邀请口令')).toBeUndefined();
   } finally {
     await ReactTestRenderer.act(async () => screen?.unmount());
+    NativeModules.GrowFamilyPeer = originalFamilyPeer;
     jest.useRealTimers();
   }
 });
@@ -1818,7 +1815,7 @@ test('the family group in Me persists its name, caregiver and selected babies', 
   await launch();
   try {
     await press('我的');
-    await press('家庭组');
+    await press('创建家庭组');
     expect(hasTabBar(screen.root)).toBe(false);
     expect(input('家庭名称').props.value).toBe('');
     expect(input('家庭名称').props.placeholder).toBe('我的家庭');
@@ -1834,10 +1831,10 @@ test('the family group in Me persists its name, caregiver and selected babies', 
     ).toBe(true);
     await ReactTestRenderer.act(async () => {
       input('家庭名称').props.onChangeText('竹叶之家');
-      input('我的称呼（选填）').props.onChangeText('妈妈');
     });
+    await press('妈妈');
     await press('米粒');
-    await press('创建家庭组');
+    await press('创建并邀请家人');
     expect(settings.familyGroup).toEqual({
       name: '竹叶之家',
       caregiverName: '妈妈',
@@ -1847,10 +1844,14 @@ test('the family group in Me persists its name, caregiver and selected babies', 
     await launch();
     await press('我的');
     await press('家庭组');
+    expect(input('家庭名称')).toBeUndefined();
+    await press('修改称呼');
+    expect(input('我的称呼').props.value).toBe('妈妈');
+    await ReactTestRenderer.act(async () => input('我的称呼').props.onChangeText('宝妈'));
+    await press('保存称呼');
+    expect(settings.familyGroup?.caregiverName).toBe('宝妈');
+    await press('家庭设置');
     expect(input('家庭名称').props.value).toBe('竹叶之家');
-    await ReactTestRenderer.act(async () => input('家庭名称').props.onFocus({}));
-    expect(input('家庭名称').props.value).toBe('竹叶之家');
-    expect(input('我的称呼（选填）').props.value).toBe('妈妈');
     expect(
       findPressable(screen.root, '团子')?.props.accessibilityState.selected,
     ).toBe(true);
@@ -1858,8 +1859,35 @@ test('the family group in Me persists its name, caregiver and selected babies', 
       findPressable(screen.root, '米粒')?.props.accessibilityState.selected,
     ).toBe(false);
     await press('米粒');
+    await ReactTestRenderer.act(async () =>
+      input('家庭名称').props.onChangeText('竹叶小窝'),
+    );
+    const previousActive = settings.active;
+    await ReactTestRenderer.act(async () =>
+      findPressable(screen.root.findByType(Modal), '添加宝宝')!.props.onPress(),
+    );
+    await ReactTestRenderer.act(async () => {
+      input('小名').props.onChangeText('小桃');
+      input('出生日期').props.onChangeText(today);
+    });
+    await press('保存档案');
+    const added = applyChanges.mock.calls
+      .flatMap(([raw]) => JSON.parse(raw))
+      .find(change => change.table === 'babies' && change.value?.nickname === '小桃')
+      .value;
+    expect(settings.familyGroup?.babyIds).toEqual(['0']);
+    expect(settings.active).toBe(previousActive);
+    expect(input('家庭名称').props.value).toBe('竹叶小窝');
+    expect(findPressable(screen.root, '米粒')?.props.accessibilityState.selected).toBe(true);
+    expect(findPressable(screen.root, '小桃')?.props.accessibilityState.selected).toBe(true);
     await press('保存家庭组');
-    expect(settings.familyGroup?.babyIds).toEqual(['0', '1']);
+    expect(settings.familyGroup?.babyIds).toEqual(['0', '1', added.id]);
+    expect(settings.familyGroup?.name).toBe('竹叶小窝');
+    expect(settings.familyGroup?.caregiverName).toBe('宝妈');
+    await press('关闭');
+    const entry = findPressable(screen.root, '家庭组')!;
+    expect(entry.findAllByType(BabyAvatar).map(avatar => avatar.props.name))
+      .toEqual(['团子', '米粒', '小桃']);
   } finally {
     await ReactTestRenderer.act(async () => screen.unmount());
   }

@@ -53,12 +53,14 @@ import {
   type Measurement,
   type Plan,
   type Reminder,
+  type Settings,
 } from './src/domain/records';
 import {
   isUnplannedChecklistRecommendation,
   type ChecklistTemplate,
   moveChecklistDates,
 } from './src/domain/child-checklist';
+import { mergeMatchingFamilyDays } from './src/domain/family-sync';
 import {
   dateRangeLabel,
   eventInDateRange,
@@ -81,8 +83,10 @@ import {
   toDraft,
   type Draft,
 } from './src/features/forms';
-import { FamilyGroupForm } from './src/features/family-group';
-import { FamilyMembers, JoinedFamily, JoinFamilyForm } from './src/features/family-members';
+import { FamilyBabyEditor, FamilyGroupForm, MemberFamilySettings } from './src/features/family-group';
+import { FamilyMembers, FamilyTag, JoinedFamily } from './src/features/family-members';
+import { FamilyInvitePanel, JoinFamilyForm } from './src/features/family-invitation';
+import { FamilyDayReview } from './src/features/family-day-review';
 import {
   useFamilySync,
   type FamilySaveSource,
@@ -98,6 +102,7 @@ import {
   TodayCareOverview,
 } from './src/features/home';
 import { MeView } from './src/features/me';
+import { VersionInfoDialog } from './src/features/version-info';
 import {
   NightCareOverview,
   NightGlow,
@@ -205,7 +210,7 @@ type Dialog =
   | { type: 'babyPicker' }
   | { type: 'babyGroupManager' }
   | { type: 'babyGroup'; initial?: BabyGroup }
-  | { type: 'familyGroup' }
+  | { type: 'familyGroup'; page?: 'create' | 'invite' | 'shareInvite' | 'review' | 'settings'; reviewHistory?: boolean; addingBaby?: boolean }
   | { type: 'joinFamily' }
   | { type: 'batchEdit'; ids: string[] }
   | { type: 'quickFeed'; date: string; members?: Baby[] }
@@ -223,6 +228,7 @@ type Dialog =
   | { type: 'groupMeasurement'; members: Baby[] }
   | { type: 'backup'; mode: 'export' | 'import' }
   | { type: 'dataManager' }
+  | { type: 'versionInfo' }
   | { type: 'history'; entries: CareEvent[] }
   | { type: 'gap'; date: string; start: number; end: number }
   | { type: 'reminder'; initial?: Reminder; recommendation?: ChecklistTemplate }
@@ -371,7 +377,9 @@ function Workspace() {
   const load = useCallback(async () => {
     setLoadFailed(false);
     try {
-      const value = await readData();
+      const stored = await readData();
+      const value = mergeMatchingFamilyDays(stored);
+      await persist(stored, value);
       current.current = value;
       setData(value);
     } catch {
@@ -422,7 +430,12 @@ function Workspace() {
           if (!previous) {
             return;
           }
-          const value = await update(previous);
+          const updated = await update(previous);
+          const familyRecordsChanged = updated.events !== previous.events ||
+            updated.reminders !== previous.reminders ||
+            updated.measurements !== previous.measurements ||
+            updated.settings[0]?.familyGroup?.babyIds !== previous.settings[0]?.familyGroup?.babyIds;
+          const value = familyRecordsChanged ? mergeMatchingFamilyDays(updated) : updated;
           await persist(previous, value);
           current.current = value;
           setData(value);
@@ -1753,10 +1766,26 @@ function Workspace() {
     }
   }
 
-  function saveBaby(entry: Baby) {
-    commit(
+  function saveBaby(entry: Baby, activate = true, familyMemberId?: string) {
+    let valid = false;
+    let saved = false;
+    return commit(
       value => {
         const previous = value.babies.find(item => item.id === entry.id);
+        const guest = value.settings[0]?.familyGuest;
+        if (familyMemberId && (
+          guest?.memberId !== familyMemberId || guest.status !== 'joined' || previous
+        )) return value;
+        const settingsPatch: Partial<Settings> = activate
+          ? { active: entry.id, activeGroup: undefined }
+          : {};
+        if (familyMemberId && guest) {
+          settingsPatch.familyGuest = {
+            ...guest,
+            pendingBabyIds: [...(guest.pendingBabyIds ?? []), entry.id],
+          };
+        }
+        valid = true;
         const profile = { ...entry, checklistAdded: previous?.checklistAdded };
         return {
           ...value,
@@ -1770,21 +1799,26 @@ function Workspace() {
                   today,
                 )
               : value.reminders,
-          settings: [
-            {
-              ...defaultSettings,
-              ...value.settings[0],
-              active: entry.id,
-              activeGroup: undefined,
-            },
-          ],
+          settings: activate || familyMemberId
+            ? [
+                {
+                  ...defaultSettings,
+                  ...value.settings[0],
+                  ...settingsPatch,
+                },
+              ]
+            : value.settings,
         };
       },
       () => {
-        setDialog(undefined);
-        setTab('首页');
+        if (!valid) return;
+        saved = true;
+        if (activate) {
+          setDialog(undefined);
+          setTab('首页');
+        }
       },
-    );
+    ).then(() => saved);
   }
 
   const returnToBabyGroups = () =>
@@ -1827,13 +1861,18 @@ function Workspace() {
     return saved;
   }
 
-  async function saveFamilyGroup(group: FamilyGroup) {
+  async function saveFamilyGroup(
+    group: FamilyGroup,
+    selection?: ReadonlyMap<string, boolean>,
+  ) {
     let saved = false;
     let valid = false;
     await commit(
       value => {
+        const current = value.settings[0]?.familyGroup;
+        const sharedIds = selection && current ? current.babyIds : group.babyIds;
         const babyIds = value.babies
-          .filter(profile => group.babyIds.includes(profile.id))
+          .filter(profile => selection?.get(profile.id) ?? sharedIds.includes(profile.id))
           .map(profile => profile.id);
         if (!babyIds.length || !group.name.trim()) return value;
         valid = true;
@@ -1851,7 +1890,7 @@ function Workspace() {
       () => {
         if (valid) {
           saved = true;
-          setDialog(undefined);
+          setDialog({ type: 'familyGroup', page: settings.familyGroup ? undefined : 'invite' });
           notify('已保存家庭组');
         }
       },
@@ -1862,30 +1901,18 @@ function Workspace() {
   function deleteFamilyGroup() {
     showNotice(
       '删除家庭组',
-      '删除本机的家庭组设置？宝宝档案和照护记录将保留。',
+      '删除后会通知家人，宝宝档案和已保存的照护记录会留在各自手机。',
       [
         { text: '取消', style: 'cancel' },
         {
           text: '删除家庭组',
           style: 'destructive',
-          onPress: () =>
-            commit(
-              value => ({
-                ...value,
-                settings: [
-                  {
-                    ...defaultSettings,
-                    ...value.settings[0],
-                    familyGroup: undefined,
-                    familyHost: undefined,
-                  },
-                ],
-              }),
-              () => {
-                setDialog(undefined);
-                notify('已删除家庭组');
-              },
-            ),
+          onPress: () => {
+            familySync.deleteFamily().then(() => {
+              setDialog(undefined);
+              notify('已删除家庭组');
+            }).catch(() => notify('家庭组未删除，请重试'));
+          },
         },
       ],
     );
@@ -1936,6 +1963,10 @@ function Workspace() {
   function deleteBaby(entry: Baby) {
     if (guestFamily?.status === 'joined' && guestFamily.babyIds.includes(entry.id)) {
       showNotice('共享宝宝档案', '请由家庭管理员管理共享宝宝档案。');
+      return;
+    }
+    if (guestFamily?.status === 'joined' && guestFamily.pendingBabyIds?.includes(entry.id)) {
+      showNotice('宝宝档案等待共享', '请先连接管理员完成同步，再由管理员管理共享档案。');
       return;
     }
     showNotice(
@@ -2798,6 +2829,12 @@ function Workspace() {
                   familySync.clearError();
                   setDialog({ type: 'familyGroup' });
                 }}
+                onCreateFamilyGroup={() => setDialog({ type: 'familyGroup', page: 'create' })}
+                onJoinFamilyGroup={openJoinFamily}
+                onInviteFamily={() => {
+                  familySync.clearError();
+                  setDialog({ type: 'familyGroup', page: 'invite' });
+                }}
                 onOpenPlans={() => setDialog({ type: 'plansManager' })}
                 onChangeAppearance={nextAppearance =>
                   changeSettings({ appearance: nextAppearance })
@@ -2805,6 +2842,7 @@ function Workspace() {
                 onChangePrecision={precision => changeSettings({ precision })}
                 onOpenPerKindPrecision={() => setDialog({ type: 'precision' })}
                 onOpenData={() => setDialog({ type: 'dataManager' })}
+                onOpenVersion={() => setDialog({ type: 'versionInfo' })}
               />
             )}
           </ScrollView>
@@ -3428,49 +3466,181 @@ function Workspace() {
         </Sheet>
       )}
 
-      {dialog?.type === 'familyGroup' && (
+      {dialog?.type === 'familyGroup' && dialog.page === 'review' && (
+        <FamilyDayReview
+          data={state}
+          sync={familySync}
+          initialHistory={dialog.reviewHistory}
+          onClose={() => {
+            familySync.clearError();
+            setDialog({ type: 'familyGroup' });
+          }}
+        />
+      )}
+
+      {dialog?.type === 'familyGroup' && dialog.page !== 'review' && (
         <Sheet
-          title={guestFamily ? '家庭组' : settings.familyGroup ? '管理家庭组' : '创建家庭组'}
-          onClose={() => setDialog(undefined)}
+          title={
+            dialog.addingBaby ? '添加宝宝' :
+            dialog.page === 'settings' ? '家庭设置' :
+            dialog.page === 'shareInvite' ? '分享家庭邀请' :
+            dialog.page === 'invite' ? '邀请家人' :
+            dialog.page === 'create' ? '创建家庭组' :
+            guestFamily?.name ?? settings.familyGroup?.name ?? '开启家庭协作'
+          }
+          compactHeader
+          compactContent={dialog.page === 'shareInvite'}
+          expanded={!dialog.page && (guestFamily ? guestFamily.status === 'joined' : !!settings.familyGroup)}
+          subtitle={dialog.page === 'shareInvite' ? '发给家人后，请对方复制整段邀请加入。' : undefined}
+          headerBadge={!dialog.page && (guestFamily ? guestFamily.status === 'joined' : !!settings.familyGroup) ? (
+            <FamilyTag tone="green" icon={<Glyph name="lock" color={theme.green} size={11} />}>
+              局域网加密
+            </FamilyTag>
+          ) : undefined}
+          headerAction={!dialog.page && (guestFamily || settings.familyGroup) ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="家庭设置"
+              onPress={() => {
+                familySync.clearError();
+                setDialog({ type: 'familyGroup', page: 'settings' });
+              }}
+              style={{
+                flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+                minHeight: 42, gap: 4, paddingHorizontal: 9, borderRadius: 22,
+                backgroundColor: theme.greenSoft,
+              }}
+            >
+              <Glyph name="gear" color={theme.green} size={16} />
+              <Words strong size={13} color={theme.green}>设置</Words>
+            </Pressable>
+          ) : undefined}
+          footer={!dialog.page && settings.familyGroup && !guestFamily ? (
+            <Button
+              label="邀请家人"
+              tone="primary"
+              icon={<Glyph name="plus" color={theme.onGreen} size={19} />}
+              iconPosition="leading"
+              disabled={familySync.busy}
+              onPress={() => {
+                familySync.clearError();
+                setDialog({ type: 'familyGroup', page: 'invite' });
+              }}
+            />
+          ) : undefined}
+          onClose={() => {
+            familySync.clearError();
+            if (dialog.addingBaby) {
+              setDialog({ ...dialog, addingBaby: false });
+              return;
+            }
+            if (dialog.page === 'shareInvite') {
+              setDialog({ type: 'familyGroup', page: 'invite' });
+              return;
+            }
+            setDialog(dialog.page && dialog.page !== 'create' ? { type: 'familyGroup' } : undefined);
+          }}
         >
-          {guestFamily ? (
+          {(dialog.page === 'invite' || dialog.page === 'shareInvite') && settings.familyGroup && (
+            <FamilyInvitePanel
+              data={state}
+              sync={familySync}
+              shareOpen={dialog.page === 'shareInvite'}
+              onShareOpen={() => {
+                familySync.clearError();
+                setDialog({ type: 'familyGroup', page: 'shareInvite' });
+              }}
+              onShareClose={() => setDialog({ type: 'familyGroup', page: 'invite' })}
+            />
+          )}
+          {(dialog.page === 'create' || (dialog.page === 'settings' && settings.familyGroup && !guestFamily)) && (
+            <FamilyGroupForm
+              key={dialog.page}
+              babies={state.babies}
+              initial={dialog.page === 'settings' ? settings.familyGroup : undefined}
+              addingBaby={dialog.addingBaby}
+              onAddingBabyChange={addingBaby =>
+                setDialog(active =>
+                  active?.type === 'familyGroup' && active.page === dialog.page
+                    ? { ...active, addingBaby }
+                    : active,
+                )
+              }
+              onCreateBaby={entry => saveBaby(entry, false)}
+              onSave={saveFamilyGroup}
+              onDelete={deleteFamilyGroup}
+            />
+          )}
+          {dialog.page === 'settings' && guestFamily && (
+            dialog.addingBaby && guestFamily.status === 'joined' ? (
+              <FamilyBabyEditor
+                shared
+                onSave={async entry => {
+                  if (!(await saveBaby(entry, false, guestFamily.memberId))) return false;
+                  setDialog(active =>
+                    active?.type === 'familyGroup' && active.page === 'settings'
+                      ? { ...active, addingBaby: false }
+                      : active,
+                  );
+                  return true;
+                }}
+              />
+            ) : (
+              <MemberFamilySettings
+                babies={state.babies}
+                guest={guestFamily}
+                busy={familySync.busy}
+                onAddBaby={() => setDialog({ type: 'familyGroup', page: 'settings', addingBaby: true })}
+                onLeave={() => showNotice(
+                  guestFamily.status === 'pending' ? '取消加入' : '退出家庭组',
+                  guestFamily.status === 'removed'
+                    ? '宝宝档案和照护记录会留在本机。'
+                    : '宝宝档案和照护记录会留在本机。连到管理员后会送达退出通知。',
+                  [
+                    { text: '返回', style: 'cancel' },
+                    { text: '确认退出', style: 'destructive', onPress: () => familySync.closeMembership()
+                      .then(() => { setDialog(undefined); notify('已退出家庭组'); })
+                      .catch(() => notify('未能退出家庭组，请重试')) },
+                  ],
+                )}
+              />
+            )
+          )}
+          {!dialog.page && (guestFamily ? (
             <JoinedFamily
               data={state}
               guest={guestFamily}
               sync={familySync}
               onJoin={() => familySync.closeMembership().then(openJoinFamily).catch(() => {})}
-              onLeave={() => showNotice(
-                guestFamily.status === 'pending' ? '取消加入' : '退出家庭组',
-                '退出后，这台手机会保留已下载的家庭记录，后续同步将停止。',
-                [
-                  { text: '返回', style: 'cancel' },
-                  {
-                    text: '确认退出',
-                    style: 'destructive',
-                    onPress: () => familySync.closeMembership()
-                      .then(() => { setDialog(undefined); notify('已退出家庭组'); })
-                      .catch(() => {}),
-                  },
-                ],
-              )}
+            />
+          ) : settings.familyGroup ? (
+            <FamilyMembers
+              data={state}
+              sync={familySync}
+              onReview={history => {
+                familySync.clearError();
+                setDialog({ type: 'familyGroup', page: 'review', reviewHistory: history });
+              }}
             />
           ) : (
             <>
-              {settings.familyGroup && <FamilyMembers data={state} sync={familySync} />}
-              <FamilyGroupForm
-                babies={state.babies}
-                initial={settings.familyGroup}
-                onSave={saveFamilyGroup}
-                onDelete={deleteFamilyGroup}
-              />
-              {!settings.familyHost && <Button label="加入家庭组" onPress={openJoinFamily} />}
+              <Card tone="cream">
+                <Words strong size={17}>家人已经建好家庭组</Words>
+                <Words muted size={13}>扫家人的二维码，或粘贴发来的邀请。</Words>
+                <Button label="加入家庭组" tone="primary" onPress={openJoinFamily} />
+              </Card>
+              <Card>
+                <Words strong size={17}>创建新的家庭组</Words>
+                <Words muted size={13}>成为管理员，选择要与家人共享的宝宝。</Words>
+                <Button label="创建家庭组" onPress={() => setDialog({ type: 'familyGroup', page: 'create' })} />
+              </Card>
             </>
-          )}
+          ))}
         </Sheet>
       )}
 
       {dialog?.type === 'joinFamily' && (
-        <Sheet title="加入家庭组" onClose={() => setDialog(undefined)}>
+        <Sheet title="加入家庭组" compactHeader onClose={() => setDialog(undefined)}>
           <JoinFamilyForm sync={familySync} onJoined={() => setDialog({ type: 'familyGroup' })} />
         </Sheet>
       )}
@@ -3611,6 +3781,10 @@ function Workspace() {
             onPress={() => setDialog({ type: 'plan', members })}
           />
         </Sheet>
+      )}
+
+      {dialog?.type === 'versionInfo' && (
+        <VersionInfoDialog onClose={() => setDialog(undefined)} />
       )}
 
       {dialog?.type === 'dataManager' && (

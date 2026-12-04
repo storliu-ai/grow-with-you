@@ -24,6 +24,16 @@ cd android
 
 APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。该参数将 JS 打入 APK，可脱离 Metro 验证建档、记录和恢复。使用开发调试签名。
 
+## 模拟器邀请真机
+
+Android 模拟器的虚拟 Wi-Fi 地址只能在虚拟网络内访问。模拟器作为邀请人时，在 Mac 上开启临时转发，把命令中的地址和网段替换为实际 Wi-Fi 配置。
+
+```sh
+python3 android/scripts/family-emulator-relay.py 192.168.2.244 192.168.2.0/24
+```
+
+在模拟器里重新打开「邀请家人」，复制邀请或扫码。App 校验转发后的设备证书，再把 Mac 的局域网地址写入邀请。保持模拟器 App 和转发开启即可测试。转发默认运行 10 分钟，退出时会恢复模拟器上的原设置。
+
 ## 发布版本
 
 ```sh

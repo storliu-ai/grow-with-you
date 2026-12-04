@@ -28,10 +28,23 @@ export type FamilyMember = {
   name: string;
   secret: string;
   approved: boolean;
+  joinedAt?: number;
   lastSync?: number;
   endpoint?: FamilyEndpoint;
 };
 export type FamilyAccess = { memberId: string; secret: string };
+export type FamilyRevocation = 'memberRemoved' | 'familyDeleted';
+export type FamilyDeparture = {
+  action: 'leave' | 'revoke';
+  member: FamilyAccess;
+  endpoint?: FamilyEndpoint;
+  reason?: FamilyRevocation;
+};
+export type FamilyPerson = {
+  name: string;
+  role: 'administrator' | 'member';
+  self?: boolean;
+};
 type FamilyChange = {
   table: FamilyTable;
   id: string;
@@ -46,26 +59,61 @@ export type FamilyConflict = {
   row?: FamilyRecord;
   member: string;
 };
+export type ImportRow = { table: FamilyTable; row: FamilyRecord };
+export type DayImportChoice = 'family' | 'member';
+export type FamilyDaySelections = Record<string, { choice: DayImportChoice; version: string }>;
+export type FamilyImportDay = {
+  key: string;
+  babyId: string;
+  date: string;
+  rows: ImportRow[];
+  decision?: {
+    choice: DayImportChoice;
+    original: ImportRow[];
+    applied: string;
+  };
+};
+export type FamilyDayImport = {
+  id: string;
+  member: string;
+  mergedDays: number;
+  days: FamilyImportDay[];
+};
+type FamilyHostInvite = {
+  token: string;
+  expiry: number;
+  approveOnAccept?: boolean;
+  acceptedCount?: number;
+};
 export type FamilyHost = {
-  invite?: { token: string; expiry: number; approveOnAccept?: boolean };
+  invite?: FamilyHostInvite;
   members: FamilyMember[];
   conflicts: FamilyConflict[];
   resolved?: string[];
+  dayImports?: FamilyDayImport[];
+  lastDeparture?: { name: string; at: number; kind: 'left' | 'removed' };
 };
 export type FamilyGuest = FamilyAccess & {
   endpoint: FamilyEndpoint;
   status: 'pending' | 'joined' | 'removed';
+  removalReason?: FamilyRevocation | 'invitationUnavailable';
   joinToken?: string;
   name: string;
   caregiverName: string;
+  caregiverNamePending?: boolean;
+  people?: FamilyPerson[];
   lastSync?: number;
   babyIds: string[];
+  pendingBabyIds?: string[];
+  supportsSharedBabyCreation?: boolean;
   revisions: Record<string, string>;
   localBabyIds: string[];
 };
 export type FamilyRequest =
   | { action: 'preview'; token: string }
   | { action: 'refresh'; member: FamilyAccess }
+  | { action: 'leave'; member: FamilyAccess }
+  | { action: 'revoke'; member: FamilyAccess; reason?: FamilyRevocation }
   | {
       action: 'join';
       token: string;
@@ -78,13 +126,49 @@ export type FamilyRequest =
       member: FamilyAccess;
       changes: FamilyChange[];
       listener?: FamilyEndpoint;
+      caregiverName?: string;
+      dayImportId?: string;
+      newBabyIds?: string[];
     };
 export type FamilyResponse =
-  | { status: 'invalid' | 'pending' | 'removed' | 'ready' }
-  | { status: 'preview'; name: string; babies: string[] }
-  | { status: 'joined'; name: string; data: FamilySnapshot };
+  | { status: 'invalid' | 'pending' | 'ready' }
+  | { status: 'removed'; confirmDeparture?: true; reason?: FamilyRevocation }
+  | {
+      status: 'preview';
+      name: string;
+      babies: string[];
+      inviter?: string;
+      expiresAt?: number;
+    }
+  | {
+      status: 'joined';
+      name: string;
+      data: FamilySnapshot;
+      people?: FamilyPerson[];
+      supportsDayImport?: true;
+      supportsSharedBabyCreation?: true;
+      dayImport?: { mergedDays: number; reviewDays: number };
+    };
 
 export const emptyFamilyHost: FamilyHost = { members: [], conflicts: [] };
+const familyInviteLimit = 10;
+
+export function familyInviteAvailable(
+  invite: FamilyHostInvite | undefined,
+  now: number,
+): invite is FamilyHostInvite {
+  return (
+    !!invite &&
+    now < invite.expiry &&
+    (invite.acceptedCount ?? 0) < familyInviteLimit
+  );
+}
+
+export function readCaregiverName(input: unknown): string | undefined {
+  if (typeof input !== 'string') return;
+  const name = input.trim();
+  if (name && name.length <= 24) return name;
+}
 
 function owner(table: FamilyTable, row: FamilyRecord): string {
   return table === 'babies'
@@ -160,9 +244,8 @@ function validChange(input: unknown): input is FamilyChange {
   );
 }
 
-// These fingerprints are for detecting edits. Device authentication uses TLS and random secrets.
-function revision(row: FamilyRecord): string {
-  const text = JSON.stringify(row, (_, value) => {
+function canonicalJson(row: object): string {
+  return JSON.stringify(row, (_, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value))
       return value;
     return Object.fromEntries(
@@ -171,6 +254,11 @@ function revision(row: FamilyRecord): string {
         .map(field => [field, value[field]]),
     );
   });
+}
+
+// These fingerprints are for detecting edits. Device authentication uses TLS and random secrets.
+function revision(row: object): string {
+  const text = canonicalJson(row);
   let first = 2166136261;
   let second = 5381;
   for (let i = 0; i < text.length; i++) {
@@ -229,7 +317,7 @@ function snapshotRevisions(snapshot: FamilySnapshot): Record<string, string> {
 }
 
 export function familyChanges(data: Data, guest: FamilyGuest): FamilyChange[] {
-  const snapshot = familySnapshot(data, guest.babyIds);
+  const snapshot = familySnapshot(data, [...guest.babyIds, ...(guest.pendingBabyIds ?? [])]);
   return familyTables.flatMap(table => {
     const current = new Set(snapshot[table].map(row => row.id));
     const changed = snapshot[table].flatMap(row => {
@@ -386,6 +474,93 @@ function sameSecret(first: string, second: string) {
   return difference === 0;
 }
 
+function validAccess(access: FamilyAccess | undefined): access is FamilyAccess {
+  return !!access && validSecret(access.memberId) && validSecret(access.secret);
+}
+
+function sameAccess(access: FamilyAccess, member: FamilyAccess) {
+  return (
+    access.memberId === member.memberId &&
+    sameSecret(access.secret, member.secret)
+  );
+}
+
+export function withFamilyDepartures(
+  data: Data,
+  patch: Partial<Data['settings'][number]>,
+  departures: FamilyDeparture[],
+) {
+  const pending = [...(data.settings[0]?.familyDepartures ?? [])];
+  for (const departure of departures) {
+    if (
+      !pending.some(
+        item =>
+          item.action === departure.action &&
+          sameAccess(item.member, departure.member),
+      )
+    )
+      pending.push(departure);
+  }
+  return withFamilySettings(data, {
+    ...patch,
+    familyDepartures: pending.length ? pending : undefined,
+  });
+}
+
+export function revokeFamilyMember(
+  member: FamilyMember,
+  reason?: FamilyRevocation,
+): FamilyDeparture {
+  return {
+    action: 'revoke',
+    member: { memberId: member.id, secret: member.secret },
+    endpoint: member.endpoint,
+    reason,
+  };
+}
+
+function readRevocation(reason: unknown): FamilyRevocation | undefined {
+  return reason === 'memberRemoved' || reason === 'familyDeleted'
+    ? reason
+    : undefined;
+}
+
+export function leaveFamily(guest: FamilyGuest): FamilyDeparture {
+  return {
+    action: 'leave',
+    member: { memberId: guest.memberId, secret: guest.secret },
+    endpoint: guest.endpoint,
+  };
+}
+
+export function acknowledgeFamilyDepartures(
+  data: Data,
+  acknowledged: FamilyDeparture[],
+) {
+  const pending = data.settings[0]?.familyDepartures ?? [];
+  const remaining = pending.filter(
+    item =>
+      !acknowledged.some(
+        done =>
+          done.action === item.action && sameAccess(done.member, item.member),
+      ),
+  );
+  return remaining.length === pending.length
+    ? data
+    : withFamilySettings(data, {
+        familyDepartures: remaining.length ? remaining : undefined,
+      });
+}
+
+export function hasPendingFamilyLeave(data: Data, member: FamilyAccess) {
+  return (
+    validAccess(member) &&
+    data.settings[0]?.familyDepartures?.some(
+      item => item.action === 'leave' && sameAccess(item.member, member),
+    ) === true
+  );
+}
+
 export function refreshFromAdministrator(data: Data, raw: unknown): boolean {
   const guest = data.settings[0]?.familyGuest;
   if (!guest || guest.status === 'removed' || !raw || typeof raw !== 'object')
@@ -414,6 +589,34 @@ function memberEndpoint(
   return { address, port: listener.port, pin: listener.pin };
 }
 
+function joinedFamilyResponse(
+  data: Data,
+  group: FamilyGroup,
+  members: FamilyMember[],
+  self: string,
+): FamilyResponse {
+  return {
+    status: 'joined',
+    name: group.name,
+    data: familySnapshot(data, group.babyIds),
+    supportsDayImport: true,
+    supportsSharedBabyCreation: true,
+    people: [
+      {
+        name: readCaregiverName(group.caregiverName) ?? '管理员',
+        role: 'administrator',
+      },
+      ...members
+        .filter(member => member.approved)
+        .map(member => ({
+          name: member.name,
+          role: 'member' as const,
+          self: member.id === self,
+        })),
+    ],
+  };
+}
+
 export function serveFamily(
   data: Data,
   raw: unknown,
@@ -424,16 +627,87 @@ export function serveFamily(
   const group = prefs?.familyGroup;
   const host = prefs?.familyHost;
   const invalid: FamilyResponse = { status: 'invalid' };
-  if (!group || !host || prefs.familyGuest || !raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object') {
     return { data, response: invalid };
   }
   const request = raw as FamilyRequest;
+  if (request.action === 'revoke') {
+    const guest = prefs?.familyGuest;
+    if (
+      !guest ||
+      !validAccess(request.member) ||
+      !sameAccess(request.member, guest)
+    )
+      return { data, response: invalid };
+    return {
+      data:
+        guest.status === 'removed'
+          ? data
+          : withFamilySettings(data, {
+              familyGuest: {
+                ...guest,
+                status: 'removed',
+                removalReason: readRevocation(request.reason),
+                joinToken: undefined,
+              },
+            }),
+      response: { status: 'removed' },
+    };
+  }
+  const membershipAction =
+    request.action === 'leave' ||
+    request.action === 'sync' ||
+    request.action === 'import';
+  const revoked =
+    membershipAction && validAccess(request.member)
+      ? prefs?.familyDepartures?.find(
+          item =>
+            item.action === 'revoke' && sameAccess(request.member, item.member),
+        )
+      : undefined;
+  if (revoked) {
+    if (request.action === 'leave')
+      return {
+        data: acknowledgeFamilyDepartures(data, [revoked]),
+        response: { status: 'removed' },
+      };
+    return {
+      data,
+      response: {
+        status: 'removed',
+        confirmDeparture: true,
+        ...(revoked.reason ? { reason: revoked.reason } : {}),
+      },
+    };
+  }
+  if (!group || !host || prefs.familyGuest) return { data, response: invalid };
+  if (request.action === 'leave') {
+    if (!validAccess(request.member)) return { data, response: invalid };
+    const member = host.members.find(
+      item => item.id === request.member.memberId,
+    );
+    if (member && !sameSecret(member.secret, request.member.secret))
+      return { data, response: invalid };
+    return {
+      data: member
+        ? withFamilySettings(data, {
+            familyHost: {
+              ...host,
+              members: host.members.filter(item => item !== member),
+              lastDeparture: member.approved
+                ? { name: member.name, at: now, kind: 'left' }
+                : host.lastDeparture,
+            },
+          })
+        : data,
+      response: { status: 'removed' },
+    };
+  }
   if (request.action === 'join' || request.action === 'preview') {
     const invite = host.invite;
     const validInvite =
       validSecret(request.token) &&
-      invite &&
-      now < invite.expiry &&
+      familyInviteAvailable(invite, now) &&
       sameSecret(request.token, invite.token);
     if (request.action === 'preview') {
       if (!validInvite) return { data, response: invalid };
@@ -443,6 +717,8 @@ export function serveFamily(
           status: 'preview',
           name: group.name,
           babies: familySnapshot(data, group.babyIds).babies.map(babyName),
+          inviter: readCaregiverName(group.caregiverName),
+          expiresAt: invite.expiry,
         },
       };
     }
@@ -458,38 +734,39 @@ export function serveFamily(
       return { data, response: invalid };
     }
     const known = host.members.find(item => item.id === applicant.memberId);
-    const joinResponse = (approved: boolean): FamilyResponse =>
+    const joinResponse = (
+      approved: boolean,
+      members: FamilyMember[],
+    ): FamilyResponse =>
       approved && request.includeSnapshot === true
-        ? {
-            status: 'joined',
-            name: group.name,
-            data: familySnapshot(data, group.babyIds),
-          }
+        ? joinedFamilyResponse(data, group, members, applicant.memberId)
         : { status: 'pending' };
     if (known && sameSecret(known.secret, applicant.secret))
-      return { data, response: joinResponse(known.approved) };
+      return { data, response: joinResponse(known.approved, host.members) };
     if (!validInvite || known) return { data, response: invalid };
     const approved = invite.approveOnAccept === true;
+    const members = [
+      ...host.members,
+      {
+        id: applicant.memberId,
+        secret: applicant.secret,
+        name: applicant.name.trim(),
+        approved,
+        joinedAt: approved ? now : undefined,
+        lastSync:
+          approved && request.includeSnapshot === true ? now : undefined,
+        endpoint: memberEndpoint(request.listener, peerAddress),
+      },
+    ];
     return {
       data: withFamilySettings(data, {
         familyHost: {
           ...host,
-          invite: undefined,
-          members: [
-            ...host.members,
-            {
-              id: applicant.memberId,
-              secret: applicant.secret,
-              name: applicant.name.trim(),
-              approved,
-              lastSync:
-                approved && request.includeSnapshot === true ? now : undefined,
-              endpoint: memberEndpoint(request.listener, peerAddress),
-            },
-          ],
+          invite: { ...invite, acceptedCount: (invite.acceptedCount ?? 0) + 1 },
+          members,
         },
       }),
-      response: joinResponse(approved),
+      response: joinResponse(approved, members),
     };
   }
   if (request.action !== 'sync' && request.action !== 'import')
@@ -506,14 +783,15 @@ export function serveFamily(
   if (!member) return { data, response: { status: 'removed' } };
   const endpoint =
     memberEndpoint(request.listener, peerAddress) ?? member.endpoint;
+  const name = readCaregiverName(request.caregiverName) ?? member.name;
   if (!member.approved) {
     const next =
-      endpoint !== member.endpoint
+      endpoint !== member.endpoint || name !== member.name
         ? withFamilySettings(data, {
             familyHost: {
               ...host,
               members: host.members.map(item =>
-                item === member ? { ...item, endpoint } : item,
+                item === member ? { ...item, endpoint, name } : item,
               ),
             },
           })
@@ -522,19 +800,71 @@ export function serveFamily(
   }
   if (!Array.isArray(request.changes) || !request.changes.every(validChange))
     return { data, response: invalid };
-  const next = applyMemberChanges(data, group, host, member, request);
-  const members = next.host.members.map(item =>
-    item.id === member.id ? { ...item, endpoint, lastSync: now } : item,
+  if (
+    request.dayImportId !== undefined &&
+    (request.action !== 'import' || !validId(request.dayImportId))
+  )
+    return { data, response: invalid };
+  const requestedBabies = new Set(
+    request.action === 'sync' && Array.isArray(request.newBabyIds)
+      ? request.newBabyIds.filter(validId)
+      : [],
   );
+  const newBabies = new Map<string, Baby>();
+  if (requestedBabies.size) {
+    const existingIds = new Set(data.babies.map(baby => baby.id));
+    for (const change of request.changes) {
+      if (
+        change.table === 'babies' &&
+        change.row &&
+        change.before === undefined &&
+        requestedBabies.has(change.id) &&
+        !existingIds.has(change.id)
+      ) {
+        newBabies.set(change.id, change.row as Baby);
+      }
+    }
+  }
+  const sharedGroup = newBabies.size
+    ? { ...group, babyIds: [...group.babyIds, ...newBabies.keys()] }
+    : group;
+  const next =
+    request.action === 'import' && request.dayImportId
+      ? applyDayImport(
+          data,
+          group,
+          host,
+          { ...member, name },
+          request.dayImportId,
+          request.changes,
+        )
+      : applyMemberChanges(
+          newBabies.size ? { ...data, babies: [...data.babies, ...newBabies.values()] } : data,
+          sharedGroup,
+          host,
+          { ...member, name },
+          request,
+        );
+  const members = next.host.members.map(item =>
+    item.id === member.id ? { ...item, endpoint, name, lastSync: now } : item,
+  );
+  const response = joinedFamilyResponse(next.data, sharedGroup, members, member.id);
+  const submitted =
+    request.dayImportId &&
+    next.host.dayImports?.find(
+      batch => batch.id === `${member.id}:${request.dayImportId}`,
+    );
+  if (submitted && response.status === 'joined')
+    response.dayImport = {
+      mergedDays: submitted.mergedDays,
+      reviewDays: submitted.days.filter(day => !day.decision).length,
+    };
   return {
     data: withFamilySettings(next.data, {
+      ...(newBabies.size ? { familyGroup: sharedGroup } : {}),
       familyHost: { ...next.host, members },
     }),
-    response: {
-      status: 'joined',
-      name: group.name,
-      data: familySnapshot(next.data, group.babyIds),
-    },
+    response,
   };
 }
 
@@ -545,12 +875,48 @@ export function receiveFamily(
   now: number,
   sentData = data,
 ): Data {
-  if (response.status === 'removed')
-    return withFamilySettings(data, {
-      familyGuest: { ...guest, status: 'removed' },
-    });
+  const currentGuest = data.settings[0]?.familyGuest;
+  const pendingBabyIds = currentGuest?.memberId === guest.memberId
+    ? currentGuest.pendingBabyIds
+    : guest.pendingBabyIds;
+  const localName =
+    currentGuest?.memberId === guest.memberId
+      ? {
+          caregiverName: currentGuest.caregiverName,
+          caregiverNamePending: currentGuest.caregiverNamePending,
+        }
+      : {
+          caregiverName: guest.caregiverName,
+          caregiverNamePending: guest.caregiverNamePending,
+        };
+  const unavailableInvitation =
+    response.status === 'invalid' &&
+    guest.status === 'pending' &&
+    !!guest.joinToken;
+  if (response.status === 'removed' || unavailableInvitation)
+    return withFamilyDepartures(
+      data,
+      {
+        familyGuest: {
+          ...guest,
+          ...localName,
+          status: 'removed',
+          pendingBabyIds: undefined,
+          removalReason:
+            response.status === 'removed'
+              ? readRevocation(response.reason)
+              : 'invitationUnavailable',
+          joinToken: undefined,
+        },
+      },
+      response.status === 'removed' && response.confirmDeparture
+        ? [leaveFamily(guest)]
+        : [],
+    );
   if (response.status === 'pending')
-    return withFamilySettings(data, { familyGuest: guest });
+    return withFamilySettings(data, {
+      familyGuest: { ...guest, ...localName },
+    });
   if (response.status !== 'joined') throw new Error('家庭同步失败，请重新尝试');
   const snapshot = response.data;
   if (
@@ -564,14 +930,27 @@ export function receiveFamily(
     throw new Error('家庭数据无法读取');
   }
   const babyIds = snapshot.babies.map(baby => baby.id);
+  const receivedPeople = Array.isArray(response.people)
+    ? response.people.filter(
+        person =>
+          person &&
+          !!readCaregiverName(person.name) &&
+          (person.role === 'administrator' || person.role === 'member'),
+      )
+    : undefined;
   const revisions = snapshotRevisions(snapshot);
   const lateChanges =
     guest.status === 'joined' && sentData !== data
       ? familyChanges(data, {
           ...guest,
-          revisions: snapshotRevisions(familySnapshot(sentData, guest.babyIds)),
+          pendingBabyIds,
+          revisions: snapshotRevisions(familySnapshot(
+            sentData,
+            [...guest.babyIds, ...(guest.pendingBabyIds ?? [])],
+          )),
         })
       : [];
+  const awaitingShare = pendingBabyIds?.filter(id => !babyIds.includes(id));
   // A backup restored on a second phone can contain the same IDs. Preserve it as local history.
   const privateIds = new Map(
     guest.status === 'pending'
@@ -633,9 +1012,18 @@ export function receiveFamily(
         guest.status === 'pending' ? undefined : data.settings[0]?.activeGroup,
       familyGuest: {
         ...guest,
+        ...localName,
+        people: receivedPeople ?? guest.people,
+        caregiverNamePending:
+          localName.caregiverNamePending &&
+          receivedPeople?.find(
+            person => person.role === 'member' && person.self === true,
+          )?.name !== localName.caregiverName,
         name: response.name,
         status: 'joined',
         babyIds,
+        pendingBabyIds: awaitingShare?.length ? awaitingShare : undefined,
+        supportsSharedBabyCreation: response.supportsSharedBabyCreation === true,
         revisions,
         lastSync: now,
         localBabyIds: guest.localBabyIds.map(id => privateIds.get(id) ?? id),
@@ -690,6 +1078,288 @@ export function legacyFamilyChanges(
           : [];
       }),
     );
+}
+
+export function dayImportId(changes: FamilyChange[]) {
+  return revision(
+    [...changes].sort((a, b) =>
+      key(a.table, a.id).localeCompare(key(b.table, b.id)),
+    ),
+  );
+}
+
+function recordDay({ table, row }: ImportRow) {
+  if (
+    table === 'events' &&
+    ((row as CareEvent).source !== 'actual' || (row as CareEvent).deleted)
+  )
+    return;
+  if (table === 'babies' || table === 'plans' || !('date' in row)) return;
+  return typeof row.date === 'string' && parseDate(row.date)
+    ? row.date
+    : undefined;
+}
+
+function recordsByDay(rows: ImportRow[]) {
+  const days = new Map<string, ImportRow[]>();
+  for (const entry of rows) {
+    const date = recordDay(entry);
+    if (!date) continue;
+    const day = JSON.stringify([owner(entry.table, entry.row), date]);
+    const entries = days.get(day);
+    if (entries) entries.push(entry);
+    else days.set(day, [entry]);
+  }
+  return days;
+}
+
+export function familyDayRows(
+  data: Data,
+  babyId: string,
+  date: string,
+): ImportRow[] {
+  return familyTables.flatMap(table =>
+    data[table].flatMap(row =>
+      owner(table, row) === babyId && recordDay({ table, row }) === date
+        ? [{ table, row }]
+        : [],
+    ),
+  );
+}
+
+export const familyDayVersion = (rows: ImportRow[]) =>
+  revision(
+    [...rows].sort((a, b) =>
+      key(a.table, a.row.id).localeCompare(key(b.table, b.row.id)),
+    ),
+  );
+
+function familyDayRecordContent({ table, row }: ImportRow) {
+  return canonicalJson([table, { ...row, id: undefined, batchId: undefined }]);
+}
+
+// Match each record at most once so separately recorded repetitions keep their count.
+export function matchingFamilyDayRows(original: ImportRow[], incoming: ImportRow[]) {
+  const originals = new Map<string, ImportRow[]>();
+  for (const entry of [...original].reverse()) {
+    const content = familyDayRecordContent(entry);
+    const matches = originals.get(content);
+    if (matches) matches.push(entry);
+    else originals.set(content, [entry]);
+  }
+  const matched = new Map<ImportRow, ImportRow>();
+  for (const entry of incoming) {
+    const match = originals.get(familyDayRecordContent(entry))?.pop();
+    if (match) matched.set(entry, match);
+  }
+  return matched;
+}
+
+function sameFamilyDay(original: ImportRow[], incoming: ImportRow[]) {
+  return original.length === incoming.length &&
+    matchingFamilyDayRows(original, incoming).size === incoming.length;
+}
+
+export function mergeMatchingFamilyDays(data: Data): Data {
+  const settings = data.settings[0];
+  const host = settings?.familyHost;
+  const group = settings?.familyGroup;
+  if (!group || !host?.dayImports || settings.familyGuest) return data;
+  const allowed = new Set(group.babyIds);
+  const pending = new Set(host.dayImports.flatMap(batch => batch.days
+    .filter(day => !day.decision && allowed.has(day.babyId))
+    .map(day => day.key)));
+  if (!pending.size) return data;
+  const current = recordsByDay(familyTables.flatMap(table => data[table].flatMap(row => {
+    const entry = { table, row };
+    const date = recordDay(entry);
+    return date && pending.has(JSON.stringify([owner(table, row), date])) ? [entry] : [];
+  })));
+  let changed = false;
+  const dayImports = host.dayImports.map(batch => {
+    const days = batch.days.filter(day => {
+      if (day.decision || !allowed.has(day.babyId)) return true;
+      const original = current.get(day.key);
+      return !original || !sameFamilyDay(original, day.rows);
+    });
+    const merged = batch.days.length - days.length;
+    if (!merged) return batch;
+    changed = true;
+    return { ...batch, mergedDays: batch.mergedDays + merged, days };
+  });
+  return changed ? withFamilySettings(data, { familyHost: { ...host, dayImports } }) : data;
+}
+
+function writeImportRows(
+  data: Data,
+  removed: ImportRow[],
+  added: ImportRow[],
+): Data {
+  if (!removed.length && !added.length) return data;
+  return {
+    ...data,
+    ...tableMap(table => {
+      const removedIds = new Set(
+        removed
+          .filter(entry => entry.table === table)
+          .map(entry => entry.row.id),
+      );
+      return [
+        ...data[table].filter(row => !removedIds.has(row.id)),
+        ...added.filter(entry => entry.table === table).map(entry => entry.row),
+      ];
+    }),
+  };
+}
+
+function applyDayImport(
+  data: Data,
+  group: FamilyGroup,
+  host: FamilyHost,
+  member: FamilyMember,
+  importId: string,
+  changes: FamilyChange[],
+) {
+  const id = `${member.id}:${importId}`;
+  if (host.dayImports?.some(batch => batch.id === id)) return { data, host };
+  const occupied = new Set(
+    familyTables.flatMap(table => data[table].map(row => key(table, row.id))),
+  );
+  const existing = recordsByDay(
+    familyTables.flatMap(table =>
+      data[table]
+        .filter(row => group.babyIds.includes(owner(table, row)))
+        .map(row => ({ table, row })),
+    ),
+  );
+  const ordinary: FamilyChange[] = [];
+  const dated: ImportRow[] = [];
+  const ids = new Set<string>();
+  for (const change of changes) {
+    const { table, row } = change;
+    const rowKey = key(table, change.id);
+    if (
+      !row ||
+      table === 'babies' ||
+      ids.has(rowKey) ||
+      !group.babyIds.includes(owner(table, row))
+    )
+      continue;
+    ids.add(rowKey);
+    if (
+      table === 'events' &&
+      ((row as CareEvent).source !== 'actual' || (row as CareEvent).deleted)
+    )
+      continue;
+    const entry = { table, row };
+    if (!recordDay(entry)) {
+      ordinary.push(change);
+      continue;
+    }
+    const incoming = occupied.has(rowKey) ? { ...row, id: newId() } : row;
+    occupied.add(key(table, incoming.id));
+    dated.push({ table, row: incoming });
+  }
+  const auto: ImportRow[] = [];
+  const days: FamilyImportDay[] = [];
+  let mergedDays = 0;
+  for (const [dayKey, rows] of recordsByDay(dated)) {
+    const original = existing.get(dayKey);
+    if (!original) {
+      auto.push(...rows);
+      mergedDays++;
+    } else if (sameFamilyDay(original, rows)) {
+      mergedDays++;
+    } else {
+      const [babyId, date] = JSON.parse(dayKey) as [string, string];
+      days.push({ key: dayKey, babyId, date, rows });
+    }
+  }
+  const next = applyMemberChanges(
+    writeImportRows(data, [], auto),
+    group,
+    host,
+    member,
+    {
+      action: 'import',
+      member: { memberId: member.id, secret: member.secret },
+      changes: ordinary,
+    },
+  );
+  return {
+    data: next.data,
+    host: {
+      ...next.host,
+      dayImports: [
+        ...(host.dayImports ?? []),
+        { id, member: member.name, mergedDays, days },
+      ],
+    },
+  };
+}
+
+export function resolveFamilyDays(
+  data: Data,
+  batchId: string,
+  selections: FamilyDaySelections,
+): Data {
+  const host = data.settings[0]?.familyHost;
+  const group = data.settings[0]?.familyGroup;
+  const batch = host?.dayImports?.find(item => item.id === batchId);
+  if (!group || !host || !batch) return data;
+  const selected = batch.days.filter(day =>
+    Object.prototype.hasOwnProperty.call(selections, day.key),
+  );
+  for (const day of selected) {
+    if (!group.babyIds.includes(day.babyId))
+      throw new Error('这个宝宝已不在共享范围内');
+    const version = familyDayVersion(familyDayRows(data, day.babyId, day.date));
+    if (
+      version !== selections[day.key].version ||
+      (day.decision && version !== day.decision.applied)
+    )
+      throw new Error('当天的家庭记录有新变动，请重新打开核对页查看');
+  }
+  if (!selected.length) return data;
+  let result = data;
+  const days = batch.days.map(day => {
+    const selection = selections[day.key];
+    if (!selection || day.decision?.choice === selection.choice) return day;
+    const current = familyDayRows(result, day.babyId, day.date);
+    const original = day.decision?.original ?? current;
+    const matches = selection.choice === 'member' ? matchingFamilyDayRows(original, day.rows) : undefined;
+    const chosen = matches ? day.rows.map(entry => matches.get(entry) ?? entry) : original;
+    if (day.decision || selection.choice === 'member') {
+      const currentKeys = new Set(
+        current.map(entry => key(entry.table, entry.row.id)),
+      );
+      if (
+        chosen.some(
+          ({ table, row }) =>
+            !currentKeys.has(key(table, row.id)) &&
+            result[table].some(item => item.id === row.id),
+        )
+      )
+        throw new Error('当天的记录编号已发生变动，请重新打开核对页查看');
+      result = writeImportRows(result, current, chosen);
+    }
+    return {
+      ...day,
+      decision: {
+        choice: selection.choice,
+        original,
+        applied: familyDayVersion(chosen),
+      },
+    };
+  });
+  return withFamilySettings(result, {
+    familyHost: {
+      ...host,
+      dayImports: host.dayImports?.map(item =>
+        item === batch ? { ...item, days } : item,
+      ),
+    },
+  });
 }
 
 export function resolveFamilyConflict(

@@ -1,16 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, DeviceEventEmitter } from 'react-native';
+import {
+  AppState,
+  DeviceEventEmitter,
+  PermissionsAndroid,
+  Platform,
+} from 'react-native';
 import {
   emptyFamilyHost,
+  acknowledgeFamilyDepartures,
+  hasPendingFamilyLeave,
+  leaveFamily,
+  revokeFamilyMember,
+  dayImportId,
   familyChanges,
+  familyInviteAvailable,
   legacyFamilyChanges,
+  readCaregiverName,
   receiveFamily,
   refreshFromAdministrator,
   resolveFamilyConflict,
+  resolveFamilyDays,
   serveFamily,
   sharedFamilyRecordsChanged,
   withFamilySettings,
+  withFamilyDepartures,
   type FamilyConflict,
+  type FamilyDaySelections,
   type FamilyEndpoint,
   type FamilyGuest,
   type FamilyInvite,
@@ -22,6 +37,8 @@ import type { Data, Settings } from '../domain/records';
 import {
   askFamily,
   familyInvitationCode,
+  familyInvitationInstructions,
+  familyInvitationTitle,
   familyPeer,
   requireFamilyPeer,
 } from '../storage/family-peer';
@@ -33,6 +50,8 @@ type Commit = (
   source?: FamilySaveSource,
 ) => Promise<void>;
 type InvitationInfo = Extract<FamilyResponse, { status: 'preview' }>;
+type MemberConnectionIssue = 'unreachable' | 'unconfirmed';
+export const familyInvitationUnavailable = '邀请码已失效，请联系管理员重新邀请';
 const BATCH_WINDOW = 3000;
 const inForeground = () =>
   AppState.currentState === 'active' || AppState.currentState === null;
@@ -42,11 +61,26 @@ export function useFamilySync(
   commit: Commit,
   readCurrent: () => Data,
 ) {
-  const [code, setCode] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [inviteActivity, setInviteActivity] = useState<{
+    token: string;
+    phase: 'preview' | 'joined';
+    name?: string;
+  }>();
+  const [dayImportResult, setDayImportResult] = useState<{
+    mergedDays: number;
+    reviewDays: number;
+  }>();
+  const [memberRefresh, setMemberRefresh] = useState<
+    'sending' | 'reached' | 'unreachable'
+  >();
+  const [memberConnectionIssues, setMemberConnectionIssues] = useState<
+    ReadonlyMap<string, MemberConnectionIssue>
+  >(new Map());
   const running = useRef(false);
   const notifying = useRef(false);
+  const manualRefreshQueued = useRef(false);
   const guestQueued = useRef<'change' | 'online' | undefined>(undefined);
   const wakeAddress = useRef<string | undefined>(undefined);
   const membersQueued = useRef(
@@ -56,11 +90,30 @@ export function useFamilySync(
   const memberAvailability = useRef(new Map<string, { offline: boolean }>());
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const flush = useRef(() => {});
+  const sendingDepartures = useRef(false);
+  const retryDepartures = useRef(false);
   const host = settings.familyHost;
   const guest = settings.familyGuest;
   const hostEnabled = !!settings.familyGroup && !!host && !guest;
-  const inviteExpiry = host?.invite?.expiry;
+  const inviteExpiry = familyInviteAvailable(host?.invite, Date.now())
+    ? host.invite.expiry
+    : undefined;
   const guestId = guest?.status !== 'removed' ? guest?.memberId : undefined;
+  const hasDepartures = !!settings.familyDepartures?.length;
+
+  const reportMemberConnection = useCallback(
+    (id: string, issue?: MemberConnectionIssue) => {
+      memberAvailability.current.set(id, { offline: !!issue });
+      setMemberConnectionIssues(previous => {
+        if (previous.get(id) === issue) return previous;
+        const next = new Map(previous);
+        if (issue) next.set(id, issue);
+        else next.delete(id);
+        return next;
+      });
+    },
+    [],
+  );
 
   const schedule = useCallback(() => {
     if (
@@ -106,6 +159,78 @@ export function useFamilySync(
     [schedule],
   );
 
+  const save = useCallback(
+    async (
+      update: (data: Data) => Data | Promise<Data>,
+      source?: FamilySaveSource,
+    ) => {
+      let saved = false;
+      let failure: unknown;
+      await commit(
+        async data => {
+          try {
+            return await update(data);
+          } catch (cause) {
+            failure = cause;
+            return data;
+          }
+        },
+        () => {
+          saved = true;
+        },
+        source,
+      );
+      if (failure) throw failure;
+      if (!saved) throw new Error('家庭操作未保存，请重试');
+    },
+    [commit],
+  );
+
+  const sendDepartures = useCallback(async () => {
+    if (!inForeground()) return;
+    const pending = (readCurrent().settings[0]?.familyDepartures ?? []).filter(
+      item => item.endpoint,
+    );
+    if (!pending.length) return;
+    if (sendingDepartures.current) {
+      retryDepartures.current = true;
+      return;
+    }
+    sendingDepartures.current = true;
+    try {
+      const results = await Promise.all(
+        pending.map(async item => {
+          try {
+            const reply = await askFamily(
+              item.endpoint!,
+              item.action === 'leave'
+                ? { action: 'leave', member: item.member }
+                : {
+                    action: 'revoke',
+                    member: item.member,
+                    reason: item.reason,
+                  },
+            );
+            return reply.status === 'removed' ? [item] : [];
+          } catch {
+            return [];
+          }
+        }),
+      );
+      const delivered = results.flat();
+      if (delivered.length)
+        await save(data => acknowledgeFamilyDepartures(data, delivered));
+    } catch {
+      // Keep successful deliveries queued if the acknowledgement could not be stored.
+    } finally {
+      sendingDepartures.current = false;
+      if (retryDepartures.current) {
+        retryDepartures.current = false;
+        sendDepartures();
+      }
+    }
+  }, [readCurrent, save]);
+
   useEffect(() => {
     const native = familyPeer();
     if (!native) return;
@@ -119,20 +244,30 @@ export function useFamilySync(
           native.reply(event.id, JSON.stringify({ status: 'invalid' }));
           return;
         }
+        if (!request || typeof request !== 'object') {
+          native.reply(event.id, JSON.stringify({ status: 'invalid' }));
+          return;
+        }
         if (request?.action === 'refresh') {
-          const accepted = refreshFromAdministrator(readCurrent(), request);
+          const data = readCurrent();
+          const accepted = refreshFromAdministrator(data, request);
+          const leaving = hasPendingFamilyLeave(data, request.member);
           native.reply(
             event.id,
-            JSON.stringify({ status: accepted ? 'ready' : 'invalid' }),
+            JSON.stringify({
+              status: accepted || leaving ? 'ready' : 'invalid',
+            }),
           );
           if (accepted) {
             wakeAddress.current = event.peerAddress;
             queueGuest(true);
           }
+          if (leaving) sendDepartures();
           return;
         }
         let result: FamilyResponse = { status: 'invalid' };
         let delivered = false;
+        let memberAdded = false;
         commit(
           data => {
             try {
@@ -142,6 +277,7 @@ export function useFamilySync(
                 Date.now(),
                 event.peerAddress,
               );
+              memberAdded = request.action === 'join' && response.data !== data;
               result = response.response;
               return response.data;
             } catch {
@@ -157,11 +293,21 @@ export function useFamilySync(
               request.member?.memberId &&
               (result.status === 'joined' || result.status === 'pending')
             ) {
-              memberAvailability.current.set(request.member.memberId, {
-                offline: false,
-              });
+              reportMemberConnection(request.member.memberId);
             }
             native.reply(event.id, JSON.stringify(result));
+            if (request.action === 'preview' && result.status === 'preview')
+              setInviteActivity({ token: request.token, phase: 'preview' });
+            if (
+              request.action === 'join' &&
+              memberAdded &&
+              result.status === 'joined'
+            )
+              setInviteActivity({
+                token: request.token,
+                phase: 'joined',
+                name: request.member.name.trim(),
+              });
           },
           request &&
             typeof request === 'object' &&
@@ -176,16 +322,17 @@ export function useFamilySync(
       },
     );
     return () => sub.remove();
-  }, [commit, queueGuest, readCurrent]);
+  }, [commit, queueGuest, readCurrent, reportMemberConnection, sendDepartures]);
 
   useEffect(() => {
     const native = familyPeer();
-    if (!native || (!hostEnabled && !guestId)) return;
+    if (!native || (!hostEnabled && !guestId && !hasDepartures)) return;
     const wakeQueue = membersQueued.current;
     const availability = memberAvailability.current;
     let active = true;
     const online = () => {
       if (!inForeground()) return;
+      sendDepartures();
       if (guestId) {
         queueGuest(true);
       } else {
@@ -221,9 +368,18 @@ export function useFamilySync(
       administratorOffline.current = false;
       wakeQueue.clear();
       availability.clear();
+      manualRefreshQueued.current = false;
       native.stop();
     };
-  }, [hostEnabled, guestId, queueGuest, queueMembers, readCurrent]);
+  }, [
+    hostEnabled,
+    guestId,
+    hasDepartures,
+    queueGuest,
+    queueMembers,
+    readCurrent,
+    sendDepartures,
+  ]);
 
   useEffect(() => {
     if (hostEnabled && inviteExpiry === undefined) familyPeer()?.stopSharing();
@@ -256,37 +412,10 @@ export function useFamilySync(
     [schedule],
   );
 
-  const save = useCallback(
-    async (
-      update: (data: Data) => Data | Promise<Data>,
-      source?: FamilySaveSource,
-    ) => {
-      let saved = false;
-      let failure: unknown;
-      await commit(
-        async data => {
-          try {
-            return await update(data);
-          } catch (cause) {
-            failure = cause;
-            return data;
-          }
-        },
-        () => {
-          saved = true;
-        },
-        source,
-      );
-      if (failure) throw failure;
-      if (!saved) throw new Error('家庭操作未保存，请重试');
-    },
-    [commit],
-  );
-
   const createInvite = () =>
     run(async () => {
       const native = requireFamilyPeer();
-      const endpoint: FamilyEndpoint = JSON.parse(await native.start());
+      await native.start();
       const token = await native.newSecret();
       let created = false;
       await save(data => {
@@ -304,51 +433,126 @@ export function useFamilySync(
           },
         });
       });
-      if (created) setCode(familyInvitationCode({ endpoint, token }));
       return created;
     });
 
-  const shareInvite = () =>
+  const publishInvite = (target: 'share' | 'copy', targetId?: string) =>
     run(async () => {
-      const invite = host?.invite;
-      if (!invite || Date.now() >= invite.expiry)
-        throw new Error('邀请码已过期，请重新生成');
+      const invite = readCurrent().settings[0]?.familyHost?.invite;
+      if (!familyInviteAvailable(invite, Date.now()))
+        throw new Error('邀请码已失效，请重新生成');
       const native = requireFamilyPeer();
       const endpoint: FamilyEndpoint = JSON.parse(
         await native.startSharing(invite.expiry),
       );
+      const current = readCurrent().settings[0]?.familyHost?.invite;
+      if (
+        !familyInviteAvailable(current, Date.now()) ||
+        current.token !== invite.token
+      )
+        throw new Error('邀请码已失效，请重新生成');
       const refreshedCode = familyInvitationCode({
         endpoint,
         token: invite.token,
       });
-      setCode(refreshedCode);
-      await native.shareInvitation(
-        [
-          '伴宝成长 · 家庭邀请码',
-          '加入时请连接同一 Wi-Fi，并请邀请人的手机保持在线。',
-          refreshedCode,
-          '在伴宝成长的「加入家庭组」粘贴邀请码。邀请码自生成起 10 分钟内可使用一次。',
-        ].join('\n'),
-      );
+      const familyName = settings.familyGroup?.name;
+      const message = [
+        familyInvitationTitle(familyName),
+        familyInvitationInstructions,
+        '请连同一 Wi-Fi，邀请人保持在线。',
+        refreshedCode,
+      ].join('\n');
+      if (target === 'copy') await native.copyInvitation(message);
+      else if (targetId) await native.shareInvitationTo(message, targetId);
+      else await native.shareInvitation(message);
+      return true;
     });
 
-  const changeMember = (id: string, approved: boolean) =>
-    save(data => {
-      const activeHost = data.settings[0]?.familyHost;
-      if (!activeHost) return data;
-      return withFamilySettings(data, {
-        familyHost: {
-          ...activeHost,
-          members: activeHost.members.flatMap(member =>
-            member.id !== id
-              ? [member]
-              : approved
-              ? [{ ...member, approved: true }]
-              : [],
-          ),
-        },
-      });
+  const makeInviteQr = () =>
+    run(async () => {
+      const invite = readCurrent().settings[0]?.familyHost?.invite;
+      if (!familyInviteAvailable(invite, Date.now())) return;
+      const native = requireFamilyPeer();
+      const endpoint: FamilyEndpoint = JSON.parse(
+        await native.startSharing(invite.expiry),
+      );
+      const code = familyInvitationCode({ endpoint, token: invite.token });
+      return { token: invite.token, uri: await native.invitationQr(code) };
     });
+
+  const scanInvite = () =>
+    run(async () => {
+      if (Platform.OS === 'android') {
+        const result = await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.CAMERA,
+        );
+        if (result !== PermissionsAndroid.RESULTS.GRANTED)
+          throw new Error('未开启相机权限，可以粘贴家人发来的邀请码');
+      }
+      return requireFamilyPeer().scanInvitation();
+    });
+
+  const checkInviteWifi = async () => requireFamilyPeer().invitationWifi();
+
+  const renameCaregiver = (value: string) =>
+    run(async () => {
+      const name = readCaregiverName(value);
+      if (!name) throw new Error('请输入 1 至 24 个字的称呼');
+      let renamed = false;
+      await save(data => {
+        const prefs = data.settings[0];
+        if (prefs?.familyGuest?.status === 'joined') {
+          renamed = true;
+          if (prefs.familyGuest.caregiverName === name) return data;
+          return withFamilySettings(data, {
+            familyGuest: {
+              ...prefs.familyGuest,
+              caregiverName: name,
+              caregiverNamePending: true,
+            },
+          });
+        }
+        if (!prefs?.familyGuest && prefs?.familyGroup) {
+          renamed = true;
+          return withFamilySettings(data, {
+            familyGroup: { ...prefs.familyGroup, caregiverName: name },
+          });
+        }
+        return data;
+      });
+      return renamed;
+    });
+
+  const changeMember = async (id: string, approved: boolean) => {
+    await save(data => {
+      const host = data.settings[0]?.familyHost;
+      const member = host?.members.find(item => item.id === id);
+      if (!host || !member) return data;
+      const members = approved
+        ? host.members.map(item =>
+            item === member ? { ...item, approved: true } : item,
+          )
+        : host.members.filter(item => item !== member);
+      return withFamilyDepartures(
+        data,
+        {
+          familyHost: {
+            ...host,
+            members,
+            lastDeparture:
+              !approved && member.approved
+                ? { name: member.name, at: Date.now(), kind: 'removed' }
+                : host.lastDeparture,
+          },
+        },
+        approved ? [] : [revokeFamilyMember(member, 'memberRemoved')],
+      );
+    });
+    if (!approved) {
+      reportMemberConnection(id);
+      sendDepartures();
+    }
+  };
 
   const inspectInvite = (invite: FamilyInvite) =>
     run(async () => {
@@ -357,7 +561,7 @@ export function useFamilySync(
         token: invite.token,
       });
       if (response.status !== 'preview')
-        throw new Error('邀请码无效或已使用，请联系管理员重新邀请');
+        throw new Error(familyInvitationUnavailable);
       return response;
     });
 
@@ -367,6 +571,8 @@ export function useFamilySync(
     caregiverName: string,
   ) =>
     run(async () => {
+      const name = readCaregiverName(caregiverName);
+      if (!name) throw new Error('请先设置你在家里的称呼');
       const native = requireFamilyPeer();
       const memberId = await native.newSecret();
       const secret = await native.newSecret();
@@ -381,7 +587,7 @@ export function useFamilySync(
           memberId,
           secret,
           name: info.name,
-          caregiverName,
+          caregiverName: name,
           status: 'pending',
           joinToken: invite.token,
           localBabyIds: data.babies.map(baby => baby.id),
@@ -413,6 +619,12 @@ export function useFamilySync(
           wakeAddress.current = undefined;
         }
         const contact = async (request: FamilyRequest) => {
+          const current = readCurrent().settings[0]?.familyGuest;
+          if (
+            current?.memberId !== member.memberId ||
+            current.status === 'removed'
+          )
+            throw new Error('已结束家庭同步');
           const response = await askFamily(guestState.endpoint, request);
           if (response.peerAddress && response.peerPort) {
             guestState = {
@@ -440,28 +652,42 @@ export function useFamilySync(
               listener,
               includeSnapshot: true,
             });
-            guestState = { ...guestState, joinToken: undefined };
-            if (joined.status === 'joined') response = joined;
+            if (joined.status !== 'invalid')
+              guestState = { ...guestState, joinToken: undefined };
+            if (joined.status === 'joined' || joined.status === 'invalid')
+              response = joined;
             else if (joined.status !== 'pending')
               response = { status: 'removed' };
           }
           response ??= await contact({
             action: 'sync',
             member,
+            caregiverName: activeGuest.caregiverName,
             listener,
             changes:
               activeGuest.status === 'joined'
                 ? familyChanges(sent, activeGuest)
                 : [],
+            newBabyIds: activeGuest.status === 'joined' && activeGuest.pendingBabyIds?.length
+              ? activeGuest.pendingBabyIds
+              : undefined,
           });
           if (mapping && response.status === 'joined') {
+            if (!response.supportsDayImport)
+              throw new Error('请管理员更新伴宝成长后，再合并旧记录');
+            const changes = legacyFamilyChanges(sent, activeGuest, mapping);
             response = await contact({
               action: 'import',
               member,
+              caregiverName: activeGuest.caregiverName,
               listener,
-              changes: legacyFamilyChanges(sent, activeGuest, mapping),
+              changes,
+              dayImportId: dayImportId(changes),
             });
             if (response.status === 'joined') {
+              if (!response.dayImport)
+                throw new Error('旧记录尚未确认收到，请再次合并');
+              setDayImportResult(response.dayImport);
               const authorized = new Set(
                 response.data.babies.map(baby => baby.id),
               );
@@ -476,7 +702,11 @@ export function useFamilySync(
           const received = response;
           let updatedStatus: FamilyGuest['status'] | undefined;
           await save(data => {
-            if (data.settings[0]?.familyGuest?.memberId !== member.memberId)
+            const currentGuest = data.settings[0]?.familyGuest;
+            if (
+              currentGuest?.memberId !== member.memberId ||
+              currentGuest.status === 'removed'
+            )
               return data;
             const next = receiveFamily(
               data,
@@ -489,6 +719,8 @@ export function useFamilySync(
             return next;
           }, 'administrator');
           administratorOffline.current = false;
+          if (received.status === 'removed' && received.confirmDeparture)
+            sendDepartures();
           return updatedStatus;
         } catch (failure) {
           if (
@@ -498,7 +730,7 @@ export function useFamilySync(
           throw failure;
         }
       }, silent),
-    [readCurrent, run, save],
+    [readCurrent, run, save, sendDepartures],
   );
 
   useEffect(() => {
@@ -513,16 +745,28 @@ export function useFamilySync(
       const queued = [...membersQueued.current.values()];
       membersQueued.current.clear();
       if (!queued.length) return;
+      const manual = manualRefreshQueued.current;
+      manualRefreshQueued.current = false;
       notifying.current = true;
       const notify = async () => {
+        let reached = false;
         try {
           await requireFamilyPeer().start();
-          if (!inForeground() || !readCurrent().settings[0]?.familyHost) return;
+          const activeHost = readCurrent().settings[0]?.familyHost;
+          if (!inForeground() || !activeHost) return;
+          const newAddresses = new Map<
+            string,
+            { previous: FamilyEndpoint; endpoint: FamilyEndpoint }
+          >();
           await Promise.all(
-            queued.map(async ({ member, force }) => {
+            queued.map(async ({ member: cached, force }) => {
+              const member = activeHost.members.find(
+                item => item.id === cached.id,
+              );
+              if (!member?.endpoint) return;
               const previous = memberAvailability.current.get(member.id);
-              if (!member.endpoint || (!force && previous?.offline)) return;
-              let offline = true;
+              if (!force && previous?.offline) return;
+              let issue: MemberConnectionIssue | undefined = 'unreachable';
               try {
                 const response = await askFamily(
                   member.endpoint,
@@ -530,21 +774,56 @@ export function useFamilySync(
                     action: 'refresh',
                     member: { memberId: member.id, secret: member.secret },
                   },
-                  false,
+                  force,
                 );
-                offline = response.status !== 'ready';
+                issue = response.status === 'ready' ? undefined : 'unconfirmed';
+                if (!issue) {
+                  reached = true;
+                  if (
+                    response.peerAddress &&
+                    response.peerPort &&
+                    (response.peerAddress !== member.endpoint.address ||
+                      response.peerPort !== member.endpoint.port)
+                  )
+                    newAddresses.set(member.id, {
+                      previous: member.endpoint,
+                      endpoint: {
+                        ...member.endpoint,
+                        address: response.peerAddress,
+                        port: response.peerPort,
+                      },
+                    });
+                }
               } catch {
                 // Leave this member suspended until an explicit reconnect event.
               }
               // An authenticated pull can arrive while the notification is in flight.
               if (memberAvailability.current.get(member.id) === previous) {
-                memberAvailability.current.set(member.id, { offline });
+                reportMemberConnection(member.id, issue);
               }
             }),
           );
+          if (newAddresses.size)
+            await save(data => {
+              const host = data.settings[0]?.familyHost;
+              if (!host) return data;
+              const members = host.members.map(member => {
+                const update = newAddresses.get(member.id);
+                return update &&
+                  member.endpoint?.pin === update.previous.pin &&
+                  member.endpoint.address === update.previous.address &&
+                  member.endpoint.port === update.previous.port
+                  ? { ...member, endpoint: update.endpoint }
+                  : member;
+              });
+              return withFamilySettings(data, {
+                familyHost: { ...host, members },
+              });
+            });
         } catch {
           // Members can retrieve the saved changes the next time they connect.
         } finally {
+          if (manual) setMemberRefresh(reached ? 'reached' : 'unreachable');
           notifying.current = false;
           schedule();
         }
@@ -554,7 +833,7 @@ export function useFamilySync(
     return () => {
       flush.current = () => {};
     };
-  }, [readCurrent, schedule, sync]);
+  }, [readCurrent, reportMemberConnection, save, schedule, sync]);
 
   const didSave = useCallback(
     (previous: Data, next: Data, source?: FamilySaveSource) => {
@@ -565,7 +844,11 @@ export function useFamilySync(
       if (
         member?.status === 'joined' &&
         source !== 'administrator' &&
-        sharedFamilyRecordsChanged(previous, next, member.babyIds)
+        (before?.familyGuest?.caregiverName !== member.caregiverName ||
+          sharedFamilyRecordsChanged(previous, next, [
+            ...member.babyIds,
+            ...(member.pendingBabyIds ?? []),
+          ]))
       ) {
         queueGuest();
       }
@@ -580,18 +863,27 @@ export function useFamilySync(
           item.approved !== oldMembers.get(item.id)?.approved,
       );
       const remaining = new Set(after.familyHost.members.map(item => item.id));
-      for (const item of oldMembers.values()) {
-        if (!remaining.has(item.id)) mustRefresh.push(item);
-      }
       queueMembers(mustRefresh, true);
 
       const oldGroup = before?.familyGroup;
       const scopeChanged =
         oldGroup?.name !== group.name ||
+        oldGroup.caregiverName !== group.caregiverName ||
         oldGroup.babyIds.length !== group.babyIds.length ||
         group.babyIds.some(id => !oldGroup.babyIds.includes(id));
+      const peopleChanged =
+        after.familyHost.members.some(
+          item =>
+            item.approved &&
+            (oldMembers.get(item.id)?.approved !== true ||
+              oldMembers.get(item.id)?.name !== item.name),
+        ) ||
+        [...oldMembers.values()].some(
+          item => item.approved && !remaining.has(item.id),
+        );
       if (
         scopeChanged ||
+        peopleChanged ||
         sharedFamilyRecordsChanged(previous, next, group.babyIds)
       ) {
         const senderId =
@@ -606,23 +898,64 @@ export function useFamilySync(
     [queueGuest, queueMembers],
   );
 
-  const closeMembership = () =>
-    save(data => withFamilySettings(data, { familyGuest: undefined }));
+  const closeMembership = async () => {
+    await save(data => {
+      const guest = data.settings[0]?.familyGuest;
+      return guest
+        ? withFamilyDepartures(
+            data,
+            { familyGuest: undefined },
+            guest.status !== 'removed' ? [leaveFamily(guest)] : [],
+          )
+        : data;
+    });
+    sendDepartures();
+  };
+
+  const deleteFamily = async () => {
+    await save(data => {
+      const prefs = data.settings[0];
+      if (!prefs?.familyGroup || prefs.familyGuest) return data;
+      return withFamilyDepartures(
+        data,
+        { familyGroup: undefined, familyHost: undefined },
+        (prefs.familyHost?.members ?? []).map(member =>
+          revokeFamilyMember(member, 'familyDeleted'),
+        ),
+      );
+    });
+    sendDepartures();
+  };
 
   const refreshMembers = () => {
-    queueMembers(readCurrent().settings[0]?.familyHost?.members ?? [], true);
+    sendDepartures();
+    const members = (
+      readCurrent().settings[0]?.familyHost?.members ?? []
+    ).filter(member => member.approved && member.endpoint);
+    if (!members.length) return;
+    manualRefreshQueued.current = true;
+    setMemberRefresh('sending');
+    queueMembers(members, true);
     clearTimeout(timer.current);
     timer.current = undefined;
     flush.current();
   };
 
   return {
-    code: host?.invite ? code : undefined,
     busy,
     error,
     clearError: () => setError(''),
     createInvite,
-    shareInvite,
+    makeInviteQr,
+    inviteActivity,
+    scanInvite,
+    checkInviteWifi,
+    shareInvite: (targetId?: string) => publishInvite('share', targetId),
+    openInviteWeChat: () => run(() => requireFamilyPeer().openInvitationWeChat()),
+    copyInvite: () => publishInvite('copy'),
+    renameCaregiver,
+    memberRefresh,
+    memberConnectionIssues,
     changeMember,
     inspectInvite,
     join,
@@ -630,7 +963,21 @@ export function useFamilySync(
     didSave,
     refreshMembers,
     closeMembership,
+    deleteFamily,
     resolve: (conflict: FamilyConflict, choice: 'family' | 'member' | 'both') =>
       save(data => resolveFamilyConflict(data, conflict.key, choice)),
+    dayImportResult,
+    resolveDays: (
+      batches: { batchId: string; selections: FamilyDaySelections }[],
+    ) =>
+      run(async () => {
+        await save(data =>
+          batches.reduce(
+            (next, { batchId, selections }) => resolveFamilyDays(next, batchId, selections),
+            data,
+          ),
+        );
+        return true;
+      }),
   };
 }

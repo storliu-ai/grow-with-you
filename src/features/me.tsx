@@ -1,6 +1,9 @@
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import {
   ageLabel,
+  dateKey,
+  formatMinute,
+  minuteOf,
   babyName,
   groupMembers,
   groupName,
@@ -12,11 +15,15 @@ import {
   type Settings,
 } from '../domain/records';
 import { Button, Card, layout, useTheme, Words } from '../ui/components';
+import { installedAppVersion } from '../storage/local';
 import { GlassTint, glassStyles } from '../ui/daylight-glass';
 import { Glyph } from '../ui/icons';
 import { BabyAvatar } from './baby-avatar';
 import { GroupAvatars } from './baby-groups';
+import { FamilyMemberAvatar } from './family-members';
 import { dateHeading } from './overview';
+
+const settingsTitleSize = 14.5;
 
 export function MeView({
   babies,
@@ -36,11 +43,15 @@ export function MeView({
   onManageGroups,
   onOpenReminders,
   onOpenFamilyGroup,
+  onCreateFamilyGroup,
+  onJoinFamilyGroup,
+  onInviteFamily,
   onOpenPlans,
   onChangeAppearance,
   onChangePrecision,
   onOpenPerKindPrecision,
   onOpenData,
+  onOpenVersion,
 }: {
   babies: Baby[];
   activeBaby: Baby;
@@ -59,22 +70,40 @@ export function MeView({
   onManageGroups: () => void;
   onOpenReminders: () => void;
   onOpenFamilyGroup: () => void;
+  onCreateFamilyGroup: () => void;
+  onJoinFamilyGroup: () => void;
+  onInviteFamily: () => void;
   onOpenPlans: () => void;
   onChangeAppearance: (appearance: Appearance) => void;
   onChangePrecision: (precision: 'hour' | 'minute') => void;
   onOpenPerKindPrecision: () => void;
   onOpenData: () => void;
+  onOpenVersion: () => void;
 }) {
   const theme = useTheme();
+  const appVersion = installedAppVersion();
+  const pendingDepartures = settings.familyDepartures?.length ?? 0;
   const currentAppearance: Appearance = settings.appearance ?? 'system';
 
-  const familyGroup = settings.familyGuest ?? settings.familyGroup;
-  const familySize = familyGroup
-    ? babies.filter(baby => familyGroup.babyIds.includes(baby.id)).length
-    : 0;
-  const familySummary = familyGroup
-    ? `${familyGroup.name} · ${familySize} 位宝宝`
-    : '设置家庭名称与成员';
+  const familyGuest = settings.familyGuest;
+  const familyGroup = familyGuest ?? settings.familyGroup;
+  const familyBabies = familyGroup ? babies.filter(baby => familyGroup.babyIds.includes(baby.id)) : [];
+  const familyNames = familyGuest
+    ? [familyGuest.caregiverName, ...(familyGuest.people ?? []).filter(person => !person.self).map(person => person.name)]
+    : [settings.familyGroup?.caregiverName || '我', ...(settings.familyHost?.members ?? []).filter(member => member.approved).map(member => member.name)];
+  const lastFamilySync = familyGuest?.lastSync ?? Math.max(0, ...(settings.familyHost?.members ?? []).filter(member => member.approved).map(member => member.lastSync ?? 0));
+  const syncedAt = lastFamilySync ? new Date(lastFamilySync) : undefined;
+  const familyActive = !familyGuest || familyGuest.status === 'joined';
+  const familyCount = familyGuest && !familyGuest.people
+    ? '家庭成员'
+    : `${familyNames.length} 位家人`;
+  const familySummary = familyGuest?.status === 'removed'
+    ? '已结束共享 · 宝宝记录仍保存在本机'
+    : familyGuest?.status === 'pending'
+    ? familyGuest.joinToken ? '等待连接管理员' : '等待管理员确认'
+    : familyGroup
+    ? `${familyCount}${familyBabies.length ? ` · 共享${familyBabies.map(babyName).join('、')}` : ''}`
+    : '与家人共享宝宝的照护和成长记录';
   const previewGroup =
     groups.find(group => group.id === activeGroupId) ?? groups[0];
   const previewMembers = previewGroup ? groupMembers(previewGroup, babies) : [];
@@ -101,7 +130,6 @@ export function MeView({
         key={baby.id}
         style={[
           styles.equalCard,
-          hasMore && styles.equalCardThree,
           {
             backgroundColor: selected ? theme.greenSoft : theme.card,
             borderColor: selected ? theme.green : theme.line,
@@ -125,11 +153,13 @@ export function MeView({
           }
           style={({ pressed }) => [
             styles.equalCardBody,
-            hasMore && styles.equalCardBodyThree,
             { opacity: pressed && !selected ? 0.78 : 1 },
           ]}
         >
-          <View style={styles.avatarStage}>
+          <View style={[
+            styles.avatarStage,
+            { backgroundColor: selected ? theme.card : theme.greenSoft },
+          ]}>
             <BabyAvatar
               avatar={baby.avatar}
               avatarPhoto={baby.avatarPhoto}
@@ -141,7 +171,6 @@ export function MeView({
               <View
                 style={[
                   styles.avatarCheck,
-                  hasMore && styles.avatarCheckThree,
                   {
                     backgroundColor: theme.green,
                     borderColor: theme.greenSoft,
@@ -150,7 +179,7 @@ export function MeView({
               >
                 <Glyph
                   name="check"
-                  size={hasMore ? 9 : 10}
+                  size={10}
                   color={theme.onGreen}
                 />
               </View>
@@ -159,28 +188,17 @@ export function MeView({
           <View style={styles.equalTextBlock}>
             <Words
               strong
-              size={hasMore ? 13.5 : 15}
+              size={15}
               color={selected ? theme.green : theme.ink}
               numberOfLines={1}
             >
               {name}
             </Words>
-            <Words muted size={hasMore ? 11.5 : 12} numberOfLines={1}>
+            <Words muted size={12} numberOfLines={1}>
               {ageLabel(baby.birth, today, 'short')}
             </Words>
           </View>
         </Pressable>
-
-        {selected && !hasMore && (
-          <View
-            pointerEvents="none"
-            style={[styles.activeTag, { backgroundColor: theme.card }]}
-          >
-            <Words strong size={10} color={theme.green}>
-              当前
-            </Words>
-          </View>
-        )}
 
         <Pressable
           accessibilityRole="button"
@@ -189,7 +207,6 @@ export function MeView({
           onPress={() => onEditBaby(baby)}
           style={({ pressed }) => [
             styles.cardEditBtn,
-            hasMore && styles.cardEditBtnThree,
             {
               backgroundColor: selected ? theme.card : theme.surfaceSoft,
               opacity: pressed ? 0.68 : 1,
@@ -198,7 +215,7 @@ export function MeView({
         >
           <Glyph
             name="edit"
-            size={hasMore ? 11.5 : 12.5}
+            size={12.5}
             color={selected ? theme.green : theme.muted}
           />
         </Pressable>
@@ -207,50 +224,27 @@ export function MeView({
   };
 
   const renderMoreBabyCard = () => (
-    <View
-      style={[
-        styles.equalCard,
-        styles.equalCardThree,
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`切换宝宝，另有 ${hiddenBabyCount} 位`}
+      onPress={onOpenBabyPicker}
+      style={({ pressed }) => [
         styles.moreBabyCard,
         {
           backgroundColor: theme.tinted,
           borderColor: theme.summaryBorder,
+          opacity: pressed ? 0.78 : 1,
         },
       ]}
     >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`切换宝宝，另有 ${hiddenBabyCount} 位`}
-        onPress={onOpenBabyPicker}
-        style={({ pressed }) => [
-          styles.equalCardBody,
-          styles.equalCardBodyThree,
-          { opacity: pressed ? 0.78 : 1 },
-        ]}
-      >
-        <View
-          style={[
-            styles.moreAvatarCircle,
-            {
-              backgroundColor: theme.card,
-              borderColor: theme.line,
-            },
-          ]}
-        >
-          <Words strong size={15.5} color={theme.green}>
-            +{hiddenBabyCount}
-          </Words>
-        </View>
-        <View style={styles.equalTextBlock}>
-          <Words strong size={13.5} color={theme.green} numberOfLines={1}>
-            更多宝宝
-          </Words>
-          <Words muted size={11.5} numberOfLines={1}>
-            共 {babies.length} 位 ›
-          </Words>
-        </View>
-      </Pressable>
-    </View>
+      <View style={[styles.moreAvatarCircle, { backgroundColor: theme.card }]}>
+        <Words strong size={12} color={theme.green}>+{hiddenBabyCount}</Words>
+      </View>
+      <View style={layout.grow}>
+        <Words strong size={13} color={theme.green}>更多宝宝</Words>
+      </View>
+      <Words strong size={17} color={theme.green}>›</Words>
+    </Pressable>
   );
 
   return (
@@ -359,39 +353,70 @@ export function MeView({
             </Pressable>
           </Card>
         ) : (
-          <View style={[styles.equalRow, hasMore && styles.equalRowThree]}>
-            {visibleBabies.map(renderEqualBabyCard)}
+          <>
+            <View style={styles.equalRow}>
+              {visibleBabies.map(renderEqualBabyCard)}
+            </View>
             {hasMore && renderMoreBabyCard()}
-          </View>
+          </>
         )}
       </View>
 
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="家庭组"
-        accessibilityHint={familySummary}
-        onPress={onOpenFamilyGroup}
-        style={({ pressed }) => ({ opacity: pressed ? 0.76 : 1 })}
-      >
-        <Card tone="summary" glassTone="mint" style={styles.relationshipCard}>
-          <View
-            style={[styles.relationshipIcon, { backgroundColor: theme.card }]}
-          >
+      <Card tone={familyGroup ? 'summary' : 'card'} glassTone="mint">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="家庭组"
+          accessibilityHint={familySummary}
+          onPress={onOpenFamilyGroup}
+          style={layout.row}
+        >
+          <View style={[styles.relationshipIcon, { backgroundColor: theme.card }]}>
             <Glyph name="home" size={18} color={theme.green} />
           </View>
-          <View style={styles.relationshipText}>
-            <Words strong size={14.5}>
-              家庭组
-            </Words>
-            <Words size={12} muted numberOfLines={1}>
-              {familySummary}
-            </Words>
+          <View style={layout.grow}>
+            <Words strong size={17}>{familyGroup?.name ?? '家庭组'}</Words>
+            {familyGroup && familyActive ? (
+              <View style={styles.familySummaryRow}>
+                <Words size={12} muted>{familyCount}</Words>
+                {!!familyBabies.length && (
+                  <View style={styles.sharedBabyAvatars} importantForAccessibility="no-hide-descendants">
+                    <Words size={11} muted>共享</Words>
+                    {familyBabies.slice(0, 4).map(baby => (
+                      <View key={baby.id} style={[styles.sharedBabyAvatar, { backgroundColor: theme.card }]}>
+                        <BabyAvatar {...baby} name={babyName(baby)} size={24} />
+                      </View>
+                    ))}
+                    {familyBabies.length > 4 && (
+                      <Words size={11} muted>+{familyBabies.length - 4}</Words>
+                    )}
+                  </View>
+                )}
+              </View>
+            ) : (
+              <Words size={12} muted>{familySummary}</Words>
+            )}
           </View>
-          <Words strong size={12} color={theme.green}>
-            {familyGroup ? '管理 ›' : '创建 ›'}
-          </Words>
-        </Card>
-      </Pressable>
+          {!!familyGroup && <Words strong size={12} color={theme.green}>进入 ›</Words>}
+        </Pressable>
+        {familyGroup ? familyActive && (
+          <View style={[layout.row, layout.space]}>
+            <View style={layout.grow}>
+              <View style={layout.wrap}>
+                {familyNames.slice(0, 4).map((name, index) => (
+                  <FamilyMemberAvatar key={`${name}-${index}`} name={name} color={index} compact />
+                ))}
+              </View>
+              <Words muted size={12}>{syncedAt ? `上次成功同步 · ${dateHeading(dateKey(syncedAt))} ${formatMinute(minuteOf(syncedAt))}` : '等待首次同步'}</Words>
+            </View>
+            {!settings.familyGuest && <Button label="邀请家人" tone="primary" compact pill onPress={onInviteFamily} />}
+          </View>
+        ) : (
+          <View style={layout.wrap}>
+            <Button label="创建家庭组" tone="primary" onPress={onCreateFamilyGroup} />
+            <Button label="加入家庭组" onPress={onJoinFamilyGroup} />
+          </View>
+        )}
+      </Card>
 
       <View style={styles.bentoRow}>
         <Pressable
@@ -693,7 +718,7 @@ export function MeView({
           ]}
         >
           <View style={layout.grow}>
-            <Words strong size={14.5}>
+            <Words strong size={settingsTitleSize}>
               加密备份、数据管理与隐私
             </Words>
             <Words muted size={11.5}>
@@ -704,12 +729,39 @@ export function MeView({
             ›
           </Words>
         </Pressable>
+        {!!appVersion && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="版本信息"
+            accessibilityHint={appVersion.version}
+            onPress={onOpenVersion}
+            style={({ pressed }) => [
+              styles.groupRow,
+              { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.line, opacity: pressed ? 0.72 : 1 },
+            ]}
+          >
+            <View style={layout.grow}>
+              <Words strong size={settingsTitleSize}>版本信息</Words>
+            </View>
+            <Words muted size={13}>v{appVersion.version}</Words>
+            <Words muted size={17}>›</Words>
+          </Pressable>
+        )}
       </Card>
+      {!!pendingDepartures && (
+        <Card tone="cream">
+          <Words strong size={13}>有 {pendingDepartures} 条家庭变更通知待送达</Words>
+          <Words muted size={12}>请双方连同一 Wi-Fi 并打开伴宝成长。</Words>
+        </Card>
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  familySummaryRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 7, rowGap: 3, marginTop: 3 },
+  sharedBabyAvatars: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 3 },
+  sharedBabyAvatar: { borderRadius: 14, padding: 1 },
   sectionBlock: { gap: 9 },
   babySectionHeading: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   manageBabies: { paddingVertical: 5, justifyContent: 'center' },
@@ -738,7 +790,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   equalRow: { flexDirection: 'row', gap: 10 },
-  equalRowThree: { gap: 8 },
   equalCard: {
     flex: 1,
     minWidth: 0,
@@ -746,8 +797,16 @@ const styles = StyleSheet.create({
     borderRadius: 17,
     position: 'relative',
   },
-  equalCardThree: { borderRadius: 15 },
-  moreBabyCard: { borderStyle: 'dashed' },
+  moreBabyCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 42,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderRadius: 14,
+  },
   activeCardShadow: {
     boxShadow: '0 6px 16px #23614C1A',
   },
@@ -756,17 +815,14 @@ const styles = StyleSheet.create({
   },
   equalCardBody: {
     flex: 1,
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: 92,
-    paddingVertical: 9,
+    minHeight: 74,
+    paddingVertical: 10,
     paddingHorizontal: 10,
-    gap: 2,
+    gap: 8,
   },
-  equalCardBodyThree: {
-    paddingHorizontal: 6,
-  },
-  avatarStage: { position: 'relative' },
+  avatarStage: { position: 'relative', padding: 2, borderRadius: 24 },
   avatarCheck: {
     position: 'absolute',
     right: -2,
@@ -778,24 +834,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  avatarCheckThree: {
-    width: 17,
-    height: 17,
-    borderRadius: 9,
-  },
   equalTextBlock: {
-    marginTop: 4,
-    alignItems: 'center',
-    maxWidth: '100%',
+    flex: 1,
+    minWidth: 0,
+    paddingRight: 18,
     gap: 2,
-  },
-  activeTag: {
-    position: 'absolute',
-    top: 9,
-    left: 10,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
   },
   cardEditBtn: {
     position: 'absolute',
@@ -807,18 +850,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  cardEditBtnThree: {
-    top: 6,
-    right: 6,
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-  },
   moreAvatarCircle: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    borderWidth: 1,
+    minWidth: 26,
+    height: 26,
+    paddingHorizontal: 5,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
   },

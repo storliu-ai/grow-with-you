@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -23,6 +25,7 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.uimanager.ViewManager
+import com.growwithyou.BuildConfig
 import com.growwithyou.R
 import org.json.JSONObject
 import java.util.Calendar
@@ -69,6 +72,25 @@ internal class LocalDataModule(context: ReactApplicationContext) : ReactContextB
   init { context.addActivityEventListener(listener) }
 
   override fun getName() = "GrowLocalData"
+
+  override fun getConstants(): Map<String, Any> = mapOf(
+    "appVersion" to BuildConfig.VERSION_NAME,
+    "appBuild" to BuildConfig.VERSION_CODE,
+  )
+
+  @ReactMethod
+  fun copyAppVersion(promise: Promise) {
+    reactApplicationContext.runOnUiQueueThread {
+      try {
+        val text = "伴宝成长 v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+        reactApplicationContext.getSystemService(ClipboardManager::class.java)
+          .setPrimaryClip(ClipData.newPlainText("版本信息", text))
+        promise.resolve(null)
+      } catch (_: Exception) {
+        promise.reject("APP_VERSION_COPY", "复制失败，请重试")
+      }
+    }
+  }
 
   @ReactMethod
   fun setPickerAppearance(appearance: String) {
@@ -231,6 +253,7 @@ internal class LocalDataModule(context: ReactApplicationContext) : ReactContextB
         settings.getJSONObject(index).apply {
           remove("familyHost")
           remove("familyGuest")
+          remove("familyDepartures")
         }
       }
       val encrypted = BackupFile.encrypt(data.toString(), password)

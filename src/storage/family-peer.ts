@@ -6,10 +6,29 @@ import type {
   FamilyResponse,
 } from '../domain/family-sync';
 
+export type FamilyShareTarget = {
+  id: string;
+  name: string;
+  subtitle?: string;
+  icon?: string;
+};
+
+export type FamilyShareDestinations = {
+  targets: FamilyShareTarget[];
+  canOpenWeChat: boolean;
+};
+
 interface FamilyPeer {
   start(): Promise<string>;
   startSharing(expiry: number): Promise<string>;
   shareInvitation(message: string): Promise<void>;
+  shareInvitationTo(message: string, targetId: string): Promise<void>;
+  familyShareTargets(): Promise<FamilyShareDestinations>;
+  openInvitationWeChat(): Promise<void>;
+  copyInvitation(message: string): Promise<void>;
+  invitationWifi(): Promise<boolean>;
+  invitationQr(code: string): Promise<string>;
+  scanInvitation(): Promise<string | null>;
   pause(): void;
   stopSharing(): void;
   stop(): void;
@@ -30,6 +49,14 @@ export function requireFamilyPeer(): FamilyPeer {
   if (!native) throw new Error('此设备暂时无法使用家庭同步');
   return native;
 }
+
+export async function loadFamilyShareTargets() {
+  return requireFamilyPeer().familyShareTargets();
+}
+
+export const familyInvitationInstructions = '在「加入家庭组」粘贴整段邀请。';
+export const familyInvitationTitle = (name?: string) =>
+  name ? `伴宝成长 · 邀请加入「${name}」` : '伴宝成长 · 家庭邀请';
 
 export function familyInvitationCode({ endpoint, token }: FamilyInvite) {
   return `GW1:${endpoint.address}:${endpoint.port}:${endpoint.pin}:${token}`;

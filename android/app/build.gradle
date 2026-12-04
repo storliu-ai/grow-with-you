@@ -147,6 +147,7 @@ dependencies {
     implementation("com.facebook.react:react-android")
     implementation("net.zetetic:sqlcipher-android:4.20.0@aar")
     implementation("androidx.sqlite:sqlite:2.7.0")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")

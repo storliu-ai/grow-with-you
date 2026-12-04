@@ -15,6 +15,9 @@ type Table = (typeof tables)[number];
 
 type Change = { table: Table; id: string; value?: { id: string } };
 interface NativeData {
+  appVersion?: string;
+  appBuild?: number;
+  copyAppVersion(): Promise<void>;
   read(): Promise<string>;
   applyChanges(changes: string): Promise<void>;
   clear(): Promise<void>;
@@ -33,6 +36,15 @@ interface NativeData {
   previewBackup(
     password: string,
   ): Promise<{ createdAt: number; data: string } | null>;
+}
+
+export function installedAppVersion() {
+  const native = NativeModules.GrowLocalData as NativeData | undefined;
+  return native?.appVersion ? { version: native.appVersion, build: native.appBuild } : undefined;
+}
+
+export async function copyAppVersion(): Promise<void> {
+  return module().copyAppVersion();
 }
 
 function module(): NativeData {
@@ -94,7 +106,7 @@ export async function previewBackup(
     throw new Error('备份内容不完整');
   }
   data.settings = data.settings.map(settings => ({
-    ...settings, familyHost: undefined, familyGuest: undefined,
+    ...settings, familyHost: undefined, familyGuest: undefined, familyDepartures: undefined,
   }));
   return { createdAt: result.createdAt, data };
 }

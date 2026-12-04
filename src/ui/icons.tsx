@@ -26,8 +26,15 @@ const paths = {
   repeat: 'M20 7H7l-3 3m16-3-3-3m-13 13h13l3-3m-16 3 3 3',
   plus: 'M12 5v14M5 12h14',
   check: 'm5 12 4 4L19 6',
+  copy: 'M9 9h11v12H9zM15 9V3H4v12h5',
+  wifi: 'M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0m-11 4a6 6 0 0 1 8 0m-4 4h.01',
+  more: 'M5 12h.01M12 12h.01M19 12h.01',
+  scan: 'M8 4H4v4m12-4h4v4m0 8v4h-4m-8 0H4v-4M4 12h16',
   chevronDown: 'm6 9 6 6 6-6',
+  gear: 'm10 2-1 3-2 1-3-.5-2 3 2 2v3l-2 2 2 3 3-.5 2 1 1 3h4l1-3 2-1 3 .5 2-3-2-2v-3l2-2-2-3-3 .5-2-1-1-3Zm6 10a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z',
+  lock: 'M6 10h12v11H6zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3',
   edit: 'm4 16-1 5 5-1L20 8l-4-4L4 16Zm10-10 4 4',
+  settings: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-5 1v4',
 } as const;
 
 type GlyphProps = { color: string; size?: number };

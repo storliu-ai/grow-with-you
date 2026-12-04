@@ -43,9 +43,11 @@ type AvatarSelection = AvatarKind | { photo: string } | undefined;
 export function BabyForm({
   initial,
   onSave,
+  saving = false,
 }: {
   initial?: Baby;
   onSave: (baby: Baby) => void;
+  saving?: boolean;
 }) {
   const [name, setName] = useState(initial?.name ?? '');
   const [nickname, setNickname] = useState(initial?.nickname ?? '');
@@ -98,14 +100,15 @@ export function BabyForm({
   };
   return (
     <View style={layout.stack}>
-      <Field label="姓名" value={name} onChangeText={setName} maxLength={40} />
+      <Field label="姓名" value={name} onChangeText={setName} maxLength={40} editable={!saving} />
       <Field
         label="小名"
         value={nickname}
         onChangeText={setNickname}
         maxLength={30}
+        editable={!saving}
       />
-      <DateField label="出生日期" value={birth} change={setBirth} pastOnly />
+      <DateField label="出生日期" value={birth} change={setBirth} pastOnly disabled={saving} />
       <Words size={13} strong>
         性别
       </Words>
@@ -115,6 +118,7 @@ export function BabyForm({
             key={value}
             label={['未填写', '女', '男'][index]}
             selected={sex === value}
+            disabled={saving}
             onPress={() => setSex(value)}
           />
         ))}
@@ -128,7 +132,7 @@ export function BabyForm({
           compact
           icon={<BabyAvatar sex={sex} name={displayName} />}
           selected={!avatar}
-          disabled={photoPending}
+          disabled={saving || photoPending}
           onPress={() => changeAvatar(undefined)}
         />
         {avatarOptions.map(value => (
@@ -139,7 +143,7 @@ export function BabyForm({
             compact
             icon={<BabyAvatar avatar={value} sex={sex} name={displayName} />}
             selected={avatar === value}
-            disabled={photoPending}
+            disabled={saving || photoPending}
             onPress={() => changeAvatar(value)}
           />
         ))}
@@ -153,7 +157,7 @@ export function BabyForm({
             photoPending ? '正在读取照片…' : photo ? '更换照片' : '从相册选照片'
           }
           selected={!!photo}
-          disabled={photoPending}
+          disabled={saving || photoPending}
           onPress={pickPhoto}
         />
       </View>
@@ -161,7 +165,7 @@ export function BabyForm({
       <Button
         label="保存档案"
         tone="primary"
-        disabled={photoPending}
+        disabled={saving || photoPending}
         onPress={save}
       />
     </View>

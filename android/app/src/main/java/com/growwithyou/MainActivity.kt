@@ -4,8 +4,33 @@ import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 class MainActivity : ReactActivity() {
+  private var onFamilyScan: ((String?) -> Unit)? = null
+  private val familyScanner = registerForActivityResult(ScanContract()) { result ->
+    val callback = onFamilyScan
+    onFamilyScan = null
+    callback?.invoke(result.contents)
+  }
+
+  internal fun scanFamilyInvitation(onResult: (String?) -> Unit) {
+    check(onFamilyScan == null)
+    val options = ScanOptions().apply {
+      setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+      setPrompt("将家人手机上的邀请二维码放入框内")
+      setOrientationLocked(false)
+      setBeepEnabled(false)
+    }
+    onFamilyScan = onResult
+    try {
+      familyScanner.launch(options)
+    } catch (failure: Exception) {
+      onFamilyScan = null
+      throw failure
+    }
+  }
 
   /**
    * Returns the name of the main component registered from JavaScript. This is used to schedule

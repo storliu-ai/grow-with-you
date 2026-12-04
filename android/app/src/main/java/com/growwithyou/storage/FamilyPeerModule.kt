@@ -2,6 +2,7 @@ package com.growwithyou.storage
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -10,6 +11,7 @@ import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -21,7 +23,11 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.google.zxing.BarcodeFormat
+import com.growwithyou.MainActivity
+import com.journeyapps.barcodescanner.BarcodeEncoder
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.Inet4Address
@@ -41,6 +47,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
@@ -100,6 +107,7 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
   )
 
   private class WifiUnavailable : IllegalStateException()
+  private class EmulatorRelayUnavailable : IllegalStateException()
 
   override fun getName() = "GrowFamilyPeer"
 
@@ -126,6 +134,15 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
         val lan = runCatching { wifi() }.getOrNull()
         if (lan == observedLan) return@execute
         observedLan = lan
+        if (lan == null) {
+          stopHost()
+        } else if (host != null || sharingTimeout != null) {
+          runCatching { ensureHost(lan) }.onFailure {
+            Log.d(TAG, "Could not rebind the family listener (${it.javaClass.simpleName})")
+          }
+        }
+        context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+          .emit("growFamilyWifiStatusChanged", lan != null)
         if (lan != null) {
           context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
             .emit("growFamilyWifiAvailable", null)
@@ -223,30 +240,53 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
   @ReactMethod fun shareInvitation(message: String, promise: Promise) =
     invitationShare.share(message, promise)
 
+  @ReactMethod fun shareInvitationTo(message: String, targetId: String, promise: Promise) =
+    invitationShare.share(message, promise, targetId)
+
+  @ReactMethod fun familyShareTargets(promise: Promise) = invitationShare.targets(promise)
+
+  @ReactMethod fun openInvitationWeChat(promise: Promise) = invitationShare.openWeChat(promise)
+
+  @ReactMethod fun copyInvitation(message: String, promise: Promise) =
+    invitationShare.copy(message, promise)
+
+  @ReactMethod fun invitationWifi(promise: Promise) =
+    promise.resolve(runCatching { wifi() }.isSuccess)
+
+  @ReactMethod fun invitationQr(code: String, promise: Promise) {
+    try {
+      require(code.startsWith("GW1:") && code.length <= 128)
+      val bitmap = BarcodeEncoder().encodeBitmap(code, BarcodeFormat.QR_CODE, 512, 512)
+      val bytes = ByteArrayOutputStream()
+      bitmap.compress(Bitmap.CompressFormat.PNG, 100, bytes)
+      promise.resolve("data:image/png;base64," + Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
+    } catch (_: Exception) {
+      promise.reject("FAMILY_QR", "二维码暂时无法生成，请复制邀请码")
+    }
+  }
+
+  @ReactMethod fun scanInvitation(promise: Promise) {
+    val activity = context.currentActivity as? MainActivity
+    if (activity == null) {
+      promise.reject("FAMILY_SCAN", "请打开伴宝成长后再扫码")
+      return
+    }
+    activity.runOnUiThread {
+      try {
+        activity.scanFamilyInvitation { code -> promise.resolve(code) }
+      } catch (_: Exception) {
+        promise.reject("FAMILY_SCAN", "相机暂时无法打开，仍可粘贴邀请码")
+      }
+    }
+  }
+
   private fun startHost(promise: Promise, expiry: Long? = null) {
     control.execute {
       try {
         paused = false
         val lan = wifi()
-        var running = host
-        if (running == null || running.lan != lan || running.socket.isClosed) {
-          stopHost()
-          val (ssl, pin) = credentials()
-          val socket = ssl.serverSocketFactory.createServerSocket() as SSLServerSocket
-          try {
-            socket.reuseAddress = true
-            socket.enabledProtocols = secureProtocols(socket.supportedProtocols)
-            socket.bind(InetSocketAddress(lan.address, PORT))
-          } catch (failure: Exception) {
-            socket.close()
-            throw failure
-          }
-          val registration = advertise(lan, pin, socket.localPort)
-          running = Host(socket, lan, pin, registration)
-          host = running
-          val listening = running
-          accept.execute { serve(listening) }
-        }
+        val running = ensureHost(lan)
+        val address = if (expiry == null) lan.address else invitationAddress(running)
         if (expiry != null) {
           val remaining = (expiry - System.currentTimeMillis()).coerceAtMost(MAX_INVITE_DURATION)
           if (remaining <= 0) {
@@ -257,15 +297,60 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
           sharingTimeout?.cancel(false)
           sharingTimeout = control.schedule({ endSharing() }, remaining, TimeUnit.MILLISECONDS)
         }
-        promise.resolve(JSONObject().put("address", lan.address.hostAddress)
+        promise.resolve(JSONObject().put("address", address.hostAddress)
           .put("port", running.socket.localPort).put("pin", running.pin).toString())
       } catch (_: WifiUnavailable) {
         promise.reject("FAMILY_NETWORK", "请先连接家庭 Wi-Fi")
+      } catch (_: EmulatorRelayUnavailable) {
+        promise.reject("FAMILY_EMULATOR_RELAY", "模拟器的局域网转发未连接，请启动转发后重试。")
       } catch (failure: Exception) {
         Log.w(TAG, "Could not start the family listener (${failure.javaClass.simpleName})")
         promise.reject("FAMILY_NETWORK", "暂时无法开启家庭邀请，请返回伴宝成长后重试")
       }
     }
+  }
+
+  private fun ensureHost(lan: Lan): Host {
+    host?.let { if (it.lan == lan && !it.socket.isClosed) return it }
+    stopHost()
+    val (ssl, pin) = credentials()
+    val socket = ssl.serverSocketFactory.createServerSocket() as SSLServerSocket
+    try {
+      socket.reuseAddress = true
+      socket.enabledProtocols = secureProtocols(socket.supportedProtocols)
+      socket.bind(InetSocketAddress(lan.address, PORT))
+    } catch (failure: Exception) {
+      socket.close()
+      throw failure
+    }
+    val listening = Host(socket, lan, pin, advertise(lan, pin, socket.localPort))
+    host = listening
+    accept.execute { serve(listening) }
+    return listening
+  }
+
+  private fun emulator() = Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish"
+
+  private fun invitationAddress(host: Host): Inet4Address {
+    if (!emulator()) return host.lan.address
+    val configured = Settings.Global.getString(context.contentResolver, EMULATOR_RELAY_SETTING)
+      ?: return host.lan.address
+    if (!configured.matches(Regex("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}"))) throw EmulatorRelayUnavailable()
+    return runCatching {
+      val address = InetAddress.getByName(configured) as Inet4Address
+      require(address.isSiteLocalAddress && address != host.lan.address)
+      val endpoint = InetSocketAddress(address, host.socket.localPort)
+      Socket().use { socket ->
+        host.lan.network.bindSocket(socket)
+        socket.connect(endpoint, 1000)
+        (pinnedClient(host.pin).socketFactory.createSocket(socket, configured, endpoint.port, true) as SSLSocket).use {
+          it.enabledProtocols = secureProtocols(it.supportedProtocols)
+          it.soTimeout = 1500
+          it.startHandshake()
+        }
+      }
+      address
+    }.getOrElse { throw EmulatorRelayUnavailable() }
   }
 
   private fun advertise(lan: Lan, pin: String, port: Int): NsdManager.RegistrationListener {
@@ -371,11 +456,18 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
         require(address.matches(Regex("[0-9.]{7,15}")))
         val cached = InetSocketAddress(InetAddress.getByName(address), endpoint.getInt("port"))
         val ssl = pinnedClient(pin)
-        val (peer, reply) = runCatching { cached to exchange(ssl, lan, cached, request) }.getOrElse { failure ->
-          if (!discoverPeer) throw failure
-          Log.d(TAG, "Direct connection failed (${failure.javaClass.simpleName}), trying Wi-Fi discovery")
-          val found = discover(lan, pin)
-          found to exchange(ssl, lan, found, request)
+        val (peer, reply) = if (discoverPeer && !emulator() && !lan.contains(cached.address)) {
+          Log.d(TAG, "Looking for the paired family device on the current Wi-Fi")
+          runCatching { exchangeDiscovered(ssl, lan, pin, request, excluded = cached) }
+            .getOrElse { cached to exchange(ssl, lan, cached, request) }
+        } else {
+          runCatching { cached to exchange(ssl, lan, cached, request) }.getOrElse { failure ->
+            val failureTypes = generateSequence(failure) { it.cause }.take(5)
+              .joinToString(" → ") { it.javaClass.simpleName }
+            Log.d(TAG, "Cached family endpoint ${cached.address.hostAddress}:${cached.port} failed ($failureTypes)")
+            if (!discoverPeer) throw failure
+            exchangeDiscovered(ssl, lan, pin, request)
+          }
         }
         promise.resolve(JSONObject(reply).put("peerAddress", peer.address.hostAddress)
           .put("peerPort", peer.port).toString())
@@ -397,12 +489,14 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
       override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
         val cert = chain.firstOrNull() ?: throw CertificateException()
         if (!MessageDigest.isEqual(fingerprint(cert).toByteArray(), pin.toByteArray())) {
-          throw CertificateException("家庭设备身份不匹配")
+          throw DeviceIdentityMismatch()
         }
       }
     }
     return SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), random) }
   }
+
+  private class DeviceIdentityMismatch : CertificateException("家庭设备身份不匹配")
 
   private fun exchange(ssl: SSLContext, lan: Lan, peer: InetSocketAddress, request: String): String {
     val address = peer.address as? Inet4Address ?: error("Invalid family peer address")
@@ -422,33 +516,115 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
   }
 
   @Suppress("DEPRECATION")
-  private fun discover(lan: Lan, pin: String): InetSocketAddress {
-    val result = CompletableFuture<InetSocketAddress>()
-    val listener = object : NsdManager.DiscoveryListener {
-      override fun onDiscoveryStarted(type: String) = Unit
-      override fun onDiscoveryStopped(type: String) = Unit
-      override fun onServiceLost(info: NsdServiceInfo) = Unit
-      override fun onStartDiscoveryFailed(type: String, error: Int) { result.completeExceptionally(IllegalStateException()) }
-      override fun onStopDiscoveryFailed(type: String, error: Int) = Unit
-      override fun onServiceFound(info: NsdServiceInfo) {
-        if (!info.serviceName.startsWith(serviceName(pin), ignoreCase = true)) return
+  private fun exchangeDiscovered(
+    ssl: SSLContext,
+    lan: Lan,
+    pin: String,
+    request: String,
+    excluded: InetSocketAddress? = null,
+  ): Pair<InetSocketAddress, String> {
+    val candidates = LinkedBlockingQueue<InetSocketAddress>(12)
+    val subscriptions = mutableMapOf<String, () -> Unit>()
+    val discoveries = mutableSetOf<String>()
+    var active = true
+    val servicePrefix = serviceName(pin)
+
+    fun resolved(info: NsdServiceInfo) {
+      val port = info.port
+      if (port !in 1..65535) return
+      val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+      addresses.filterIsInstance<Inet4Address>()
+        .filter { it.isSiteLocalAddress && it != lan.address }
+        .sortedByDescending(lan::contains)
+        .forEach { candidates.offer(InetSocketAddress(it, port)) }
+    }
+
+    fun resolveOnce(info: NsdServiceInfo) {
+      runCatching {
         nsd.resolveService(info, object : NsdManager.ResolveListener {
           override fun onResolveFailed(found: NsdServiceInfo, error: Int) = Unit
-          override fun onServiceResolved(found: NsdServiceInfo) {
-            val addresses = if (Build.VERSION.SDK_INT >= 34) found.hostAddresses else listOfNotNull(found.host)
-            val address = addresses.firstOrNull(lan::contains) ?: return
-            result.complete(InetSocketAddress(address, found.port))
-          }
+          override fun onServiceResolved(found: NsdServiceInfo) = resolved(found)
         })
       }
     }
+
+    val listener = object : NsdManager.DiscoveryListener {
+      override fun onDiscoveryStarted(type: String) = Unit
+      override fun onDiscoveryStopped(type: String) = Unit
+      override fun onStartDiscoveryFailed(type: String, error: Int) {
+        Log.d(TAG, "Family Wi-Fi discovery could not start ($error)")
+      }
+      override fun onStopDiscoveryFailed(type: String, error: Int) = Unit
+
+      override fun onServiceLost(info: NsdServiceInfo) {
+        synchronized(subscriptions) {
+          discoveries.remove(info.serviceName)
+          subscriptions.remove(info.serviceName)?.invoke()
+        }
+      }
+
+      override fun onServiceFound(info: NsdServiceInfo) {
+        if (!info.serviceName.startsWith(servicePrefix, ignoreCase = true)) return
+        synchronized(subscriptions) {
+          if (!active || discoveries.size >= 12 || !discoveries.add(info.serviceName)) return
+          if (Build.VERSION.SDK_INT >= 34) {
+            val watcher = object : NsdManager.ServiceInfoCallback {
+              override fun onServiceUpdated(update: NsdServiceInfo) = resolved(update)
+              override fun onServiceLost() = Unit
+              override fun onServiceInfoCallbackUnregistered() = Unit
+              override fun onServiceInfoCallbackRegistrationFailed(error: Int) {
+                synchronized(subscriptions) {
+                  if (active && info.serviceName in subscriptions) resolveOnce(info)
+                }
+              }
+            }
+            subscriptions[info.serviceName] = {
+              runCatching { nsd.unregisterServiceInfoCallback(watcher) }
+            }
+            runCatching {
+              nsd.registerServiceInfoCallback(info, context.mainExecutor, watcher)
+            }.onFailure {
+              subscriptions.remove(info.serviceName)
+              resolveOnce(info)
+            }
+          } else {
+            resolveOnce(info)
+          }
+        }
+      }
+    }
+
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DISCOVERY_WINDOW)
     if (Build.VERSION.SDK_INT >= 33) {
       nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, lan.network, context.mainExecutor, listener)
     } else {
       nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, listener)
     }
-    return try { result.get(3500, TimeUnit.MILLISECONDS) }
-    finally { runCatching { nsd.stopServiceDiscovery(listener) } }
+    val attempted = mutableSetOf<InetSocketAddress>()
+    var failure: Exception = java.util.concurrent.TimeoutException()
+    try {
+      while (attempted.size < DISCOVERY_CANDIDATES) {
+        val remaining = deadline - System.nanoTime()
+        if (remaining <= 0) break
+        val endpoint = candidates.poll(remaining, TimeUnit.NANOSECONDS) ?: break
+        if (endpoint == excluded || !attempted.add(endpoint)) continue
+        try {
+          val reply = exchange(ssl, lan, endpoint, request)
+          Log.d(TAG, "Reconnected to the paired family device at ${endpoint.address.hostAddress}:${endpoint.port}")
+          return endpoint to reply
+        } catch (cause: Exception) {
+          failure = cause
+        }
+      }
+      throw failure
+    } finally {
+      synchronized(subscriptions) {
+        active = false
+        subscriptions.values.forEach { it() }
+        subscriptions.clear()
+      }
+      runCatching { nsd.stopServiceDiscovery(listener) }
+    }
   }
 
   private fun readFrame(socket: SSLSocket): String {
@@ -469,7 +645,6 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
   }
 
   override fun invalidate() {
-    invitationShare.invalidate()
     connectivity.unregisterNetworkCallback(wifiCallback)
     control.execute { stopHosting() }
     control.shutdown()
@@ -485,8 +660,11 @@ internal class FamilyPeerModule(private val context: ReactApplicationContext) :
     const val SERVICE = "_gwyfamily._tcp."
     const val RSA_ALIAS = "grow-family-tls-v1"
     const val EC_ALIAS = "grow-family-tls-ec-v1"
+    const val EMULATOR_RELAY_SETTING = "gwy_family_emulator_relay"
     const val PORT = 39742
     const val TIMEOUT = 10_000
+    const val DISCOVERY_WINDOW = 5000L
+    const val DISCOVERY_CANDIDATES = 4
     const val MAX_INVITE_DURATION = 10 * 60_000L
     const val MAX_FRAME = 24 * 1024 * 1024
   }

@@ -167,6 +167,7 @@ export interface Settings {
   babyGroups?: BabyGroup[];
   familyGroup?: FamilyGroup;
   familyHost?: FamilyHost;
+  familyDepartures?: FamilyDeparture[];
   familyGuest?: FamilyGuest;
   appearance?: Appearance;
   lastFeedKind?: Kind;
@@ -651,4 +652,4 @@ export function lastCareStatus(events: CareEvent[], now = new Date()) {
       : undefined,
   };
 }
-import type { FamilyGuest, FamilyHost } from './family-sync';
+import type { FamilyDeparture, FamilyGuest, FamilyHost } from './family-sync';

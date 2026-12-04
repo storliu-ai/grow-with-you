@@ -1,11 +1,19 @@
 import {
+  acknowledgeFamilyDepartures,
   familyChanges,
+  dayImportId,
+  familyDayRows,
+  familyDayVersion,
   legacyFamilyChanges,
   matchFamilyBabies,
   receiveFamily,
+  revokeFamilyMember,
   refreshFromAdministrator,
   resolveFamilyConflict,
+  resolveFamilyDays,
   serveFamily,
+  withFamilyDepartures,
+  withFamilySettings,
   type FamilyGuest,
 } from '../src/domain/family-sync';
 import {
@@ -81,7 +89,70 @@ function guest(localBabyIds: string[] = []): FamilyGuest {
   };
 }
 
-test('consumes an invitation once and authorizes only selected data after approval', () => {
+test('an approved member can share a new baby and its offline records in one sync', () => {
+  const administrator = host();
+  const joined = serveFamily(administrator, { action: 'sync', member, changes: [] }, 1).response;
+  let device = receiveFamily(emptyData, guest(), joined, 1);
+  const profile = baby('new-baby', '米粒');
+  const feed = milk('new-baby-feed', profile.id, 120);
+  device = withFamilySettings({
+    ...device,
+    babies: [...device.babies, profile],
+    events: [...device.events, feed],
+  }, {
+    familyGuest: { ...device.settings[0].familyGuest!, pendingBabyIds: [profile.id] },
+  });
+  const memberState = device.settings[0].familyGuest!;
+  const request = {
+    action: 'sync',
+    member,
+    newBabyIds: [profile.id, 'private'],
+    changes: [
+      ...familyChanges(device, memberState),
+      { table: 'babies', id: 'private', row: baby('private', '不应被共享') },
+    ],
+  };
+  const oldReply = serveFamily(administrator, { ...request, newBabyIds: undefined }, 2).response;
+  if (oldReply.status !== 'joined') throw new Error('Expected a family snapshot');
+  delete oldReply.supportsSharedBabyCreation;
+  const waiting = receiveFamily(device, memberState, oldReply, 2);
+  expect(waiting.settings[0].familyGuest).toMatchObject({
+    pendingBabyIds: [profile.id],
+    supportsSharedBabyCreation: false,
+  });
+  expect(waiting.events).toContainEqual(feed);
+
+  for (const blocked of [host(false), withFamilySettings(administrator, {
+    familyHost: {
+      ...administrator.settings[0].familyHost!,
+      members: [{ id: memberId, name: '奶奶', secret, approved: false }],
+    },
+  })]) {
+    expect(serveFamily(blocked, request, 3).data.babies).not.toContainEqual(profile);
+  }
+  const published = serveFamily(administrator, request, 4);
+  expect(published.data.settings[0].familyGroup?.babyIds).toEqual(['shared', profile.id]);
+  expect(published.data.babies.find(baby => baby.id === 'private')?.name).toBe('小雨');
+  expect(published.data.events).toContainEqual(feed);
+  const retried = serveFamily(published.data, request, 5);
+  expect(retried.data.babies.filter(baby => baby.id === profile.id)).toHaveLength(1);
+  expect(retried.data.events.filter(event => event.id === feed.id)).toHaveLength(1);
+  const lateFeed = milk('late-feed', profile.id, 90);
+  const received = receiveFamily(
+    { ...waiting, events: [...waiting.events, lateFeed] },
+    waiting.settings[0].familyGuest!,
+    published.response,
+    5,
+    waiting,
+  );
+  expect(received.settings[0].familyGuest?.pendingBabyIds).toBeUndefined();
+  expect(received.settings[0].familyGuest?.babyIds).toContain(profile.id);
+  expect(familyChanges(received, received.settings[0].familyGuest!)).toMatchObject([
+    { table: 'events', row: lateFeed },
+  ]);
+});
+
+test('keeps a legacy invitation valid and authorizes only selected data after approval', () => {
   const initial = host(false);
   expect(
     serveFamily(initial, { action: 'preview', token }, 105).response.status,
@@ -94,7 +165,7 @@ test('consumes an invitation once and authorizes only selected data after approv
   expect(joined.response.status).toBe('pending');
   expect(
     serveFamily(joined.data, { action: 'preview', token }, 15).response.status,
-  ).toBe('invalid');
+  ).toBe('preview');
   expect(
     serveFamily(joined.data, { action: 'sync', member, changes: [] }, 20)
       .response.status,
@@ -156,8 +227,136 @@ test('accepting a new invitation authorizes the member and returns the first sna
       },
       20,
     ).response.status,
-  ).toBe('invalid');
+  ).toBe('joined');
   expect(serveFamily(host(false), request, 10).response.status).toBe('pending');
+});
+
+test('a single invitation admits ten new members before expiry and keeps retries idempotent', () => {
+  let owner = host();
+  owner.settings[0].familyHost!.invite!.approveOnAccept = true;
+  const preview = { action: 'preview', token };
+  const request = (index: number, invitationToken = token) => ({
+    action: 'join',
+    token: invitationToken,
+    member: {
+      memberId: `device${index}`.padEnd(43, 'x'),
+      secret,
+      name: `家人 ${index}`,
+    },
+    includeSnapshot: true,
+  });
+  expect(serveFamily(owner, request(1), 100).response.status).toBe('invalid');
+  for (let index = 1; index <= 10; index++) {
+    expect(serveFamily(owner, preview, 50).response.status).toBe('preview');
+    const result = serveFamily(owner, request(index), 50);
+    expect(result.response.status).toBe('joined');
+    owner = result.data;
+    expect(serveFamily(owner, request(index), 51).data).toBe(owner);
+  }
+  owner = JSON.parse(JSON.stringify(owner));
+  expect(owner.settings[0].familyHost?.members).toHaveLength(11);
+  expect(serveFamily(owner, request(9), 100).response.status).toBe('joined');
+  expect(serveFamily(owner, preview, 60).response.status).toBe('invalid');
+  expect(serveFamily(owner, request(11), 60)).toEqual({
+    data: owner,
+    response: { status: 'invalid' },
+  });
+  owner = serveFamily(owner, { action: 'leave', member: request(1).member }, 65).data;
+  expect(serveFamily(owner, request(11), 70).response.status).toBe('invalid');
+  const newToken = 'j'.repeat(43);
+  owner.settings[0].familyHost!.invite = {
+    token: newToken,
+    expiry: 150,
+    approveOnAccept: true,
+  };
+  expect(serveFamily(owner, request(11), 75).response.status).toBe('invalid');
+  expect(serveFamily(owner, request(11, newToken), 75).response.status).toBe('joined');
+});
+
+test('an invitation that becomes unavailable after preview can be retried with a new code', () => {
+  const memberWaiting = { ...guest(), joinToken: token };
+  const result = receiveFamily(emptyData, memberWaiting, { status: 'invalid' }, 50);
+  expect(result.settings[0].familyGuest).toMatchObject({
+    status: 'removed',
+    removalReason: 'invitationUnavailable',
+    joinToken: undefined,
+  });
+  expect(result.settings[0].familyDepartures).toBeUndefined();
+});
+
+test('approved members see the roster and nickname sync preserves a newer local edit', () => {
+  const owner = host();
+  owner.settings[0].familyGroup!.caregiverName = '爸爸';
+  owner.settings[0].familyHost!.members.push(
+    {
+      id: 'b'.repeat(43),
+      secret: 'k'.repeat(43),
+      name: '妈妈',
+      approved: true,
+    },
+    {
+      id: 'c'.repeat(43),
+      secret: 'l'.repeat(43),
+      name: '待确认成员',
+      approved: false,
+    },
+  );
+  const request = {
+    action: 'sync',
+    member,
+    changes: [],
+    caregiverName: '奶奶',
+  };
+  const first = serveFamily(owner, request, 50);
+  expect(first.response).toMatchObject({
+    people: [
+      { name: '爸爸', role: 'administrator' },
+      { name: '奶奶', role: 'member', self: true },
+      { name: '妈妈', role: 'member', self: false },
+    ],
+  });
+  const joined = receiveFamily(emptyData, guest(), first.response, 50);
+  const sentGuest = joined.settings[0].familyGuest!;
+  const edited = withFamilySettings(joined, {
+    familyGuest: {
+      ...sentGuest,
+      caregiverName: '姥姥',
+      caregiverNamePending: true,
+    },
+  });
+  const received = receiveFamily(edited, sentGuest, first.response, 55, joined);
+  expect(received.settings[0].familyGuest).toMatchObject({
+    caregiverName: '姥姥',
+    caregiverNamePending: true,
+  });
+  const forbidden = serveFamily(
+    owner,
+    {
+      ...request,
+      member: { ...member, secret: 'x'.repeat(43) },
+      caregiverName: '姥姥',
+    },
+    60,
+  );
+  expect(forbidden.response).toEqual({ status: 'removed' });
+  expect(forbidden.data).toBe(owner);
+  const confirmed = serveFamily(
+    first.data,
+    { ...request, caregiverName: '姥姥' },
+    60,
+  );
+  expect(confirmed.data.settings[0].familyHost?.members[0].name).toBe('姥姥');
+  const active = received.settings[0].familyGuest!;
+  expect(
+    receiveFamily(received, active, confirmed.response, 60).settings[0]
+      .familyGuest,
+  ).toMatchObject({
+    caregiverName: '姥姥',
+    caregiverNamePending: false,
+    people: expect.arrayContaining([
+      { name: '姥姥', role: 'member', self: true },
+    ]),
+  });
 });
 
 test('automatically maps unique names and nicknames and asks about ambiguous or absent matches', () => {
@@ -325,4 +524,223 @@ test('an approved device can register its authenticated address and verify a ref
       member: { ...member, secret: 'x'.repeat(43) },
     }),
   ).toBe(false);
+});
+
+test('historical imports merge single-source days and resolve overlapping days as whole sets', () => {
+  const day = (index: number) => `2026-11-0${index}`;
+  const original = host();
+  original.events = [
+    ...[1, 2, 3, 4, 5].map(i => ({
+      ...milk(`a${i}`, 'shared', 100),
+      date: day(i),
+    })),
+    { ...milk('private4', 'private', 80), date: day(4) },
+  ];
+  original.measurements = [
+    { id: 'a4-weight', babyId: 'shared', date: day(4), weight: 5 },
+  ];
+  const changes = [4, 5, 6, 7].map(i => ({
+    table: 'events' as const,
+    id: `b${i}`,
+    row: { ...milk(`b${i}`, 'shared', 150, 730), date: day(i) },
+  }));
+  const request = {
+    action: 'import',
+    member,
+    changes,
+    dayImportId: dayImportId(changes),
+  };
+  const uploaded = serveFamily(original, request, 60);
+  expect(uploaded.response).toMatchObject({
+    dayImport: { mergedDays: 2, reviewDays: 2 },
+  });
+  const batch = uploaded.data.settings[0].familyHost!.dayImports![0];
+  expect(batch.days.map(item => item.date)).toEqual([day(4), day(5)]);
+  expect(uploaded.data.events.map(item => item.id)).toEqual([
+    'a1',
+    'a2',
+    'a3',
+    'a4',
+    'a5',
+    'private4',
+    'b6',
+    'b7',
+  ]);
+  const retry = serveFamily(uploaded.data, request, 65).data;
+  expect(retry.events).toEqual(uploaded.data.events);
+  expect(retry.settings[0].familyHost!.dayImports).toHaveLength(1);
+  const selections = (choices: ('family' | 'member')[]) =>
+    Object.fromEntries(
+      batch.days.map((entry, index) => [
+        entry.key,
+        {
+          choice: choices[index],
+          version: familyDayVersion(
+            familyDayRows(retry, entry.babyId, entry.date),
+          ),
+        },
+      ]),
+    );
+  const mixed = resolveFamilyDays(
+    retry,
+    batch.id,
+    selections(['family', 'member']),
+  );
+  expect(mixed.events.map(item => item.id).sort()).toEqual([
+    'a1',
+    'a2',
+    'a3',
+    'a4',
+    'b5',
+    'b6',
+    'b7',
+    'private4',
+  ]);
+  expect(mixed.measurements).toEqual(original.measurements);
+  const bulk = resolveFamilyDays(
+    retry,
+    batch.id,
+    selections(['member', 'member']),
+  );
+  expect(bulk.events.map(item => item.id).sort()).toEqual([
+    'a1',
+    'a2',
+    'a3',
+    'b4',
+    'b5',
+    'b6',
+    'b7',
+    'private4',
+  ]);
+  expect(bulk.measurements).toEqual([]);
+  const four = batch.days[0];
+  const restored = resolveFamilyDays(bulk, batch.id, {
+    [four.key]: {
+      choice: 'family',
+      version: familyDayVersion(familyDayRows(bulk, four.babyId, four.date)),
+    },
+  });
+  expect(restored.measurements).toEqual(original.measurements);
+  expect(restored.events.some(item => item.id === 'a4')).toBe(true);
+  const edited = {
+    ...retry,
+    events: [...retry.events, { ...milk('late4', 'shared', 80), date: day(4) }],
+  };
+  expect(() =>
+    resolveFamilyDays(edited, batch.id, selections(['member', 'member'])),
+  ).toThrow('当天的家庭记录有新变动');
+});
+
+test('identical legacy days are merged once and extra or changed records still require review', () => {
+  const original = host();
+  const differentDate = '2026-11-16';
+  const repeatedDate = '2026-11-17';
+  const feed = milk('family-feed', 'shared', 120);
+  original.events = [
+    feed,
+    { ...feed, id: 'family-second-feed' },
+    { ...feed, id: 'family-different', date: differentDate },
+    { ...feed, id: 'family-repeated', date: repeatedDate },
+  ];
+  const changes = [
+    { ...feed, id: 'member-feed', batchId: 'mobile-batch' },
+    { ...feed, id: 'member-second-feed' },
+    { ...feed, id: 'member-different', date: differentDate, note: '喝完拍嗝' },
+    { ...feed, id: 'member-repeated', date: repeatedDate },
+    { ...feed, id: 'member-extra', date: repeatedDate },
+  ].map(row => ({ table: 'events' as const, id: row.id, row }));
+  const request = { action: 'import', member, changes, dayImportId: dayImportId(changes) };
+  const result = serveFamily(original, request, 60);
+  expect(result.data.events).toEqual(original.events);
+  expect(result.response).toMatchObject({ dayImport: { mergedDays: 1, reviewDays: 2 } });
+  expect(result.data.settings[0].familyHost?.dayImports?.[0].days.map(day => day.date))
+    .toEqual([differentDate, repeatedDate]);
+  const retry = serveFamily(result.data, request, 65);
+  expect(retry.response).toMatchObject({ dayImport: { mergedDays: 1, reviewDays: 2 } });
+  expect(retry.data.events).toEqual(original.events);
+});
+
+test('leaving removes the right member once and keeps family records intact', () => {
+  const original = host();
+  const rejected = serveFamily(
+    original,
+    { action: 'leave', member: { ...member, secret: 'x'.repeat(43) } },
+    55,
+  );
+  expect(rejected).toEqual({ data: original, response: { status: 'invalid' } });
+  const first = serveFamily(original, { action: 'leave', member }, 60);
+  expect(first.response).toEqual({ status: 'removed' });
+  expect(first.data.settings[0].familyHost?.members).toEqual([]);
+  expect(first.data.settings[0].familyHost?.lastDeparture).toEqual({
+    name: '奶奶',
+    kind: 'left',
+    at: 60,
+  });
+  expect(first.data.events).toBe(original.events);
+  expect(serveFamily(first.data, { action: 'leave', member }, 61).data).toBe(
+    first.data,
+  );
+});
+
+test('deleted families notify online members and still revoke a member reconnecting later', () => {
+  const original = host();
+  const active = { ...guest(), status: 'joined' as const };
+  const receiver = withFamilySettings(original, {
+    familyHost: undefined,
+    familyGroup: undefined,
+    familyGuest: active,
+  });
+  const notice = revokeFamilyMember(
+    original.settings[0].familyHost!.members[0],
+    'familyDeleted',
+  );
+  const deleted = withFamilyDepartures(
+    original,
+    { familyGroup: undefined, familyHost: undefined },
+    [notice],
+  );
+  const bad = serveFamily(
+    receiver,
+    { action: 'revoke', member: { ...member, secret: 'x'.repeat(43) } },
+    55,
+  );
+  expect(bad).toEqual({ data: receiver, response: { status: 'invalid' } });
+  const pushed = serveFamily(
+    receiver,
+    { action: 'revoke', member, reason: notice.reason },
+    60,
+  );
+  expect(pushed.response).toEqual({ status: 'removed' });
+  expect(pushed.data.settings[0].familyGuest?.status).toBe('removed');
+  expect(pushed.data.settings[0].familyGuest?.removalReason).toBe(
+    'familyDeleted',
+  );
+  expect(pushed.data.events).toBe(receiver.events);
+  expect(
+    acknowledgeFamilyDepartures(deleted, [notice]).settings[0].familyDepartures,
+  ).toBeUndefined();
+
+  const pulled = serveFamily(
+    deleted,
+    { action: 'sync', member, changes: [] },
+    70,
+  );
+  expect(pulled.response).toEqual({
+    status: 'removed',
+    confirmDeparture: true,
+    reason: 'familyDeleted',
+  });
+  const next = receiveFamily(receiver, active, pulled.response, 70);
+  expect(next.settings[0].familyGuest?.status).toBe('removed');
+  expect(next.settings[0].familyGuest?.removalReason).toBe('familyDeleted');
+  expect(next.events).toBe(receiver.events);
+  const receipt = next.settings[0].familyDepartures![0];
+  expect(receipt.action).toBe('leave');
+  const acknowledged = serveFamily(
+    deleted,
+    { action: receipt.action, member: receipt.member },
+    71,
+  );
+  expect(acknowledged.response).toEqual({ status: 'removed' });
+  expect(acknowledged.data.settings[0].familyDepartures).toBeUndefined();
 });

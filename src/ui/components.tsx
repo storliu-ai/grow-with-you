@@ -413,14 +413,22 @@ export function Sheet({
   title,
   subtitle,
   headerBadge,
+  headerAction,
   compactHeader = false,
+  compactContent = false,
+  expanded = false,
+  footer,
   children,
   onClose,
 }: {
   title: string;
   subtitle?: string;
   headerBadge?: ReactNode;
+  headerAction?: ReactNode;
   compactHeader?: boolean;
+  compactContent?: boolean;
+  expanded?: boolean;
+  footer?: ReactNode;
   children: ReactNode;
   onClose: () => void;
 }) {
@@ -443,6 +451,9 @@ export function Sheet({
           style={[
             styles.sheet,
             t.glass && styles.glassSheet,
+            compactContent && styles.compactSheet,
+            expanded && styles.expandedSheet,
+            !!footer && styles.sheetWithFooter,
             {
               backgroundColor: t.glass ? '#F7FDF9F2' : t.card,
               borderColor: t.line,
@@ -463,6 +474,7 @@ export function Sheet({
               layout.row,
               layout.space,
               styles.sheetTitle,
+              compactContent && styles.compactSheetTitle,
               { borderBottomColor: t.line },
             ]}
           >
@@ -479,6 +491,7 @@ export function Sheet({
                 </Words>
               )}
             </View>
+            {headerAction}
             {compactHeader ? (
               <Pressable
                 accessibilityRole="button"
@@ -503,10 +516,19 @@ export function Sheet({
           </View>
           <ScrollView
             keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.sheetContent}
+            contentContainerStyle={[
+              styles.sheetContent,
+              expanded && styles.expandedSheetContent,
+              compactContent && styles.compactSheetContent,
+            ]}
           >
             {children}
           </ScrollView>
+          {!!footer && (
+            <SafeAreaView edges={['bottom']} style={[styles.sheetFooter, { backgroundColor: t.card, borderColor: t.line }]}>
+              {footer}
+            </SafeAreaView>
+          )}
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -600,12 +622,16 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     boxShadow: '0 -7px 26px #173D3A38',
   },
+  compactSheet: { maxHeight: '64%', paddingBottom: 16 },
+  expandedSheet: { height: '90%' },
+  sheetWithFooter: { paddingBottom: 0 },
   sheetTitle: {
     paddingHorizontal: 20,
     paddingTop: 14,
     paddingBottom: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  compactSheetTitle: { paddingTop: 10, paddingBottom: 7, borderBottomWidth: 0 },
   sheetHeadingRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -631,5 +657,13 @@ const styles = StyleSheet.create({
     paddingBottom: 20,
     paddingTop: 12,
     gap: 13,
+  },
+  compactSheetContent: { paddingTop: 4, paddingBottom: 10, gap: 11 },
+  expandedSheetContent: { flexGrow: 1 },
+  sheetFooter: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 14,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
 });
