@@ -359,23 +359,71 @@ test('approved members see the roster and nickname sync preserves a newer local 
   });
 });
 
-test('automatically maps unique names and nicknames and asks about ambiguous or absent matches', () => {
+test('only a unique normalized full name matches automatically', () => {
   expect(
     matchFamilyBabies(
       [
-        baby('a', '李团团'),
+        baby('a', ' 李团团 '),
         baby('b', '平平'),
-        baby('c', '小花'),
-        baby('d', '豆豆'),
+        baby('c', '', '小花'),
+        baby('d', 'x'),
+        baby('e', '朵朵'),
+        baby('f', '朵朵'),
       ],
       [
-        baby('x', '团团', '李团团'),
-        baby('y', '陈平', '平平'),
-        baby('z', '丁平', '平平'),
+        baby('x', '李团团', '团团'),
+        baby('y', '平平', '小平'),
+        baby('z', '平平', '大平'),
         baby('w', 'Ｘ', '豆豆'),
+        baby('flower', '小花'),
+        baby('duoduo', '朵朵'),
       ],
     ),
   ).toEqual({ a: 'x', d: 'w' });
+});
+
+test('acknowledged history import collapses matching profiles, including duplicates left by older imports', () => {
+  const administrator = host();
+  const snapshot = serveFamily(administrator, { action: 'sync', member, changes: [] }, 1).response;
+  const localBaby = baby('old', '李团团');
+  const sibling = baby('sibling', '李豆豆');
+  const localEvent = { ...milk('earlier-milk', localBaby.id, 140), date: '2026-11-14' };
+  const conflictingEvent = milk('other-milk', localBaby.id, 150);
+  const local = receiveFamily({
+    ...emptyData,
+    babies: [localBaby, sibling],
+    events: [localEvent, conflictingEvent],
+  }, guest(), snapshot, 1);
+  const sent = withFamilySettings(local, {
+    active: localBaby.id,
+    activeGroup: 'siblings',
+    babyGroups: [{ id: 'siblings', babyIds: [localBaby.id, sibling.id] }],
+  });
+  const joined = sent.settings[0].familyGuest!;
+  const mapping = matchFamilyBabies([localBaby, sibling], [administrator.babies[0]]);
+  const changes = legacyFamilyChanges(sent, joined, mapping);
+  const request = { action: 'import', member, changes, dayImportId: dayImportId(changes) } as const;
+  const first = serveFamily(administrator, request, 2);
+  const retry = serveFamily(first.data, request, 3);
+  expect(retry.response).toMatchObject({ dayImport: { mergedDays: 1, reviewDays: 1 } });
+
+  const concurrent = { ...sent, events: [...sent.events, milk('late', localBaby.id, 160)] };
+  const preserved = receiveFamily(concurrent, joined, retry.response, 3, sent, mapping);
+  expect(preserved.babies).toContainEqual(localBaby);
+  expect(preserved.events).toContainEqual(milk('late', localBaby.id, 160));
+
+  const merged = receiveFamily(sent, joined, retry.response, 3, sent, mapping);
+  expect(merged.babies.map(profile => profile.id)).toEqual(['sibling', 'shared']);
+  expect(merged.events).toContainEqual({ ...localEvent, babyId: 'shared' });
+  expect(merged.events.some(event => event.babyId === localBaby.id)).toBe(false);
+  expect(merged.settings[0]).toMatchObject({
+    active: 'shared',
+    activeGroup: 'siblings',
+    babyGroups: [{ id: 'siblings', babyIds: ['shared', 'sibling'] }],
+  });
+  expect(retry.data.settings[0].familyHost?.dayImports?.[0].days[0].rows)
+    .toContainEqual({ table: 'events', row: { ...conflictingEvent, babyId: 'shared' } });
+  expect(familyChanges(merged, merged.settings[0].familyGuest!)).toEqual([]);
 });
 
 test('receiving family data preserves local history and opted-in duplicates await a decision', () => {

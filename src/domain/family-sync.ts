@@ -39,6 +39,7 @@ export type FamilyDeparture = {
   member: FamilyAccess;
   endpoint?: FamilyEndpoint;
   reason?: FamilyRevocation;
+  noticeDismissed?: boolean;
 };
 export type FamilyPerson = {
   name: string;
@@ -874,6 +875,7 @@ export function receiveFamily(
   response: FamilyResponse,
   now: number,
   sentData = data,
+  mergedBabies?: Record<string, string>,
 ): Data {
   const currentGuest = data.settings[0]?.familyGuest;
   const pendingBabyIds = currentGuest?.memberId === guest.memberId
@@ -1004,7 +1006,7 @@ export function receiveFamily(
     }
     return rows;
   });
-  return withFamilySettings(
+  const received = withFamilySettings(
     { ...data, ...synced },
     {
       active: guest.status === 'pending' ? babyIds[0] ?? active : active,
@@ -1030,27 +1032,30 @@ export function receiveFamily(
       },
     },
   );
+  return response.dayImport && mergedBabies
+    ? finishFamilyBabyMerge(data, sentData, received, mergedBabies)
+    : received;
+}
+
+export function localFamilyBabies(data: Data, guest: FamilyGuest): Baby[] {
+  const shared = new Set([...guest.babyIds, ...(guest.pendingBabyIds ?? [])]);
+  return data.babies.filter(baby => !shared.has(baby.id));
 }
 
 export function matchFamilyBabies(
   local: Baby[],
   shared: Baby[],
 ): Record<string, string> {
-  const names = (baby: Baby) =>
-    [baby.name, baby.nickname]
-      .map(name => name?.normalize('NFKC').trim().toLocaleLowerCase())
-      .filter(Boolean);
-  const pairs = local.flatMap(baby => {
-    const aliases = names(baby);
-    const matches = shared.filter(profile =>
-      names(profile).some(name => aliases.includes(name)),
-    );
-    return matches.length === 1 ? [[baby.id, matches[0].id] as const] : [];
-  });
+  const name = (baby: Baby) => baby.name?.normalize('NFKC').trim().toLowerCase();
+  const unique = (nameToFind: string, profiles: Baby[]) =>
+    profiles.filter(baby => name(baby) === nameToFind);
   return Object.fromEntries(
-    pairs.filter(
-      ([, to]) => pairs.filter(([, target]) => target === to).length === 1,
-    ),
+    local.flatMap(baby => {
+      const identity = name(baby);
+      if (!identity || unique(identity, local).length !== 1) return [];
+      const matches = unique(identity, shared);
+      return matches.length === 1 ? [[baby.id, matches[0].id]] : [];
+    }),
   );
 }
 
@@ -1060,7 +1065,7 @@ export function legacyFamilyChanges(
   mapping: Record<string, string>,
 ): FamilyChange[] {
   const allowed = new Set(guest.babyIds);
-  const source = new Set(guest.localBabyIds.filter(id => !allowed.has(id)));
+  const source = new Set(localFamilyBabies(data, guest).map(baby => baby.id));
   return familyTables
     .filter(table => table !== 'babies')
     .flatMap(table =>
@@ -1078,6 +1083,76 @@ export function legacyFamilyChanges(
           : [];
       }),
     );
+}
+
+function finishFamilyBabyMerge(
+  current: Data,
+  sent: Data,
+  received: Data,
+  mapping: Record<string, string>,
+): Data {
+  const settings = received.settings[0];
+  const guest = settings.familyGuest!;
+  const shared = new Set(guest.babyIds);
+  const merged = new Map(localFamilyBabies(received, guest).flatMap(baby => {
+    const target = mapping[baby.id];
+    // Edits made during the upload still belong to the original local profile.
+    return shared.has(target) && !sharedFamilyRecordsChanged(sent, current, [baby.id])
+      ? [[baby.id, target] as const]
+      : [];
+  }));
+  if (!merged.size) return received;
+
+  const profiles = new Map(received.babies.map(baby => [baby.id, baby]));
+  for (const [local, target] of merged) {
+    const family = profiles.get(target)!;
+    const baby = profiles.get(local)!;
+    const keepFamilyAvatar = family.avatar || family.avatarPhoto;
+    profiles.set(target, {
+      ...family,
+      name: family.name?.trim() ? family.name : baby.name,
+      nickname: family.nickname?.trim() ? family.nickname : baby.nickname,
+      sex: family.sex === 'unknown' ? baby.sex : family.sex,
+      avatar: keepFamilyAvatar ? family.avatar : baby.avatar,
+      avatarPhoto: keepFamilyAvatar ? family.avatarPhoto : baby.avatarPhoto,
+      checklistAdded: family.checklistAdded || baby.checklistAdded,
+    });
+    profiles.delete(local);
+  }
+
+  const existingEvents = new Set(received.events
+    .filter(event => !merged.has(event.babyId))
+    .map(event => event.id));
+  const events = received.events.flatMap(event => {
+    const target = merged.get(event.babyId);
+    if (!target) return [event];
+    // Day import handles actual records. Keep local estimates and deletion markers too.
+    if (event.source === 'actual' && !event.deleted) return [];
+    if (existingEvents.has(event.id)) return [];
+    return [{ ...event, babyId: target }];
+  });
+  const babyGroups = settings.babyGroups?.flatMap(group => {
+    const babyIds = [...new Set(group.babyIds.map(id => merged.get(id) ?? id))];
+    return babyIds.length >= 2 ? [{ ...group, babyIds }] : [];
+  });
+  return withFamilySettings({
+    ...received,
+    babies: [...profiles.values()],
+    events,
+    measurements: received.measurements.filter(row => !merged.has(row.babyId)),
+    plans: received.plans.filter(row => !merged.has(row.babyId)),
+    reminders: received.reminders.filter(row => !merged.has(row.babyId)),
+  }, {
+    active: settings.active ? merged.get(settings.active) ?? settings.active : undefined,
+    babyGroups,
+    activeGroup: babyGroups?.some(group => group.id === settings.activeGroup)
+      ? settings.activeGroup
+      : undefined,
+    familyGuest: {
+      ...guest,
+      localBabyIds: guest.localBabyIds.filter(id => !merged.has(id)),
+    },
+  });
 }
 
 export function dayImportId(changes: FamilyChange[]) {
@@ -1222,8 +1297,10 @@ function applyDayImport(
 ) {
   const id = `${member.id}:${importId}`;
   if (host.dayImports?.some(batch => batch.id === id)) return { data, host };
-  const occupied = new Set(
-    familyTables.flatMap(table => data[table].map(row => key(table, row.id))),
+  const occupied = new Map(
+    familyTables.flatMap(table => data[table].map(row =>
+      [key(table, row.id), owner(table, row)] as const,
+    )),
   );
   const existing = recordsByDay(
     familyTables.flatMap(table =>
@@ -1253,11 +1330,17 @@ function applyDayImport(
       continue;
     const entry = { table, row };
     if (!recordDay(entry)) {
-      ordinary.push(change);
+      const existingOwner = occupied.get(rowKey);
+      if (existingOwner && existingOwner !== owner(table, row)) {
+        const newRowId = newId();
+        ordinary.push({ ...change, id: newRowId, row: { ...row, id: newRowId } });
+      } else {
+        ordinary.push(change);
+      }
       continue;
     }
     const incoming = occupied.has(rowKey) ? { ...row, id: newId() } : row;
-    occupied.add(key(table, incoming.id));
+    occupied.set(key(table, incoming.id), owner(table, incoming));
     dated.push({ table, row: incoming });
   }
   const auto: ImportRow[] = [];

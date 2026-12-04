@@ -199,11 +199,15 @@ test('first-run onboarding saves the chosen animal and sex', async () => {
     button('小猫').props.onPress();
   });
   expect(button('小猫').findByType(BabyAvatar).props.sex).toBe('female');
+  await ReactTestRenderer.act(async () => button('保存档案').props.onPress());
+  expect(applyChanges).not.toHaveBeenCalled();
+  expect(screen.root.findAllByType(Words).some(node => node.props.children === '请填写宝宝姓名')).toBe(true);
+  await ReactTestRenderer.act(async () => field('姓名').props.onChangeText('  林点点  '));
   await ReactTestRenderer.act(async () => button('小马').props.onPress());
   await ReactTestRenderer.act(async () => button('保存档案').props.onPress());
   expect(JSON.parse(applyChanges.mock.calls[0][0])[0]).toMatchObject({
     table: 'babies',
-    value: { avatar: 'horse', sex: 'female' },
+    value: { name: '林点点', nickname: '点点', avatar: 'horse', sex: 'female' },
   });
   expect(screen.root.findByType(BabyAvatar).props).toMatchObject({
     avatar: 'horse',
@@ -1436,6 +1440,9 @@ test.each([3, 4, 6])(
       expect(control('团子，当前宝宝')).toBeDefined();
       expect(control('米粒，点击切换')).toBeDefined();
       expect(control('豆豆，点击切换')).toBeUndefined();
+      const row = control(more)!.parent!;
+      expect(findPressable(row, '团子，当前宝宝')).toBeDefined();
+      expect(findPressable(row, '米粒，点击切换')).toBeDefined();
       await press(more);
       expect(
         control(`${menuItem(babies[0])}，当前宝宝`)!.props.accessibilityState
@@ -1867,6 +1874,7 @@ test('the family group in Me persists its name, caregiver and selected babies', 
       findPressable(screen.root.findByType(Modal), '添加宝宝')!.props.onPress(),
     );
     await ReactTestRenderer.act(async () => {
+      input('姓名').props.onChangeText('林小桃');
       input('小名').props.onChangeText('小桃');
       input('出生日期').props.onChangeText(today);
     });

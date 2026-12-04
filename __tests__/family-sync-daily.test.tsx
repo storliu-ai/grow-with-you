@@ -9,6 +9,8 @@ import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
 import {
   emptyFamilyHost,
+  dayImportId,
+  legacyFamilyChanges,
   receiveFamily,
   serveFamily,
   type FamilyGuest,
@@ -18,6 +20,7 @@ import {
   defaultSettings,
   emptyData,
   offsetDate,
+  type Data,
 } from '../src/domain/records';
 import { familyInvitationCode } from '../src/storage/family-peer';
 import { Button, Words } from '../src/ui/components';
@@ -48,6 +51,76 @@ function findPressable(
       .at(0)
   );
 }
+
+test('merging an already imported same-name baby keeps one profile on the member device', async () => {
+  const member = { memberId: 'm'.repeat(43), secret: 's'.repeat(43) };
+  const endpoint = { address: '192.168.1.20', port: 39742, pin: 'p'.repeat(43) };
+  const today = dateKey();
+  const baby = { name: '李团团', nickname: '团团', birth: offsetDate(today, -30), sex: 'unknown', checklistAdded: true } as const;
+  const shared = { ...baby, id: 'shared' };
+  const local = { ...baby, id: 'old' };
+  const event = {
+    id: 'member-feed', babyId: local.id, kind: 'formula', date: today,
+    precision: 'minute', minute: 600, amount: 120, source: 'actual',
+  } as const;
+  let host: Data = {
+    ...emptyData,
+    babies: [shared],
+    settings: [{
+      ...defaultSettings,
+      familyGroup: { name: '家', babyIds: [shared.id] },
+      familyHost: {
+        ...emptyFamilyHost,
+        members: [{ id: member.memberId, secret: member.secret, name: '妈妈', approved: true }],
+      },
+    }],
+  };
+  const pending: FamilyGuest = {
+    ...member, endpoint, status: 'pending', name: '家', caregiverName: '妈妈',
+    babyIds: [], localBabyIds: [], revisions: {},
+  };
+  const first = serveFamily(host, { action: 'sync', member, changes: [] }, 1);
+  const device = receiveFamily({ ...emptyData, babies: [local], events: [event] }, pending, first.response, 1);
+  const guest = device.settings[0].familyGuest!;
+  const changes = legacyFamilyChanges(device, guest, { [local.id]: shared.id });
+  const earlier = serveFamily(first.data, { action: 'import', member, changes, dayImportId: dayImportId(changes) }, 2);
+  host = earlier.data;
+  const oldState = receiveFamily(device, guest, earlier.response, 2);
+  const applyChanges = jest.fn().mockResolvedValue(undefined);
+  NativeModules.GrowLocalData = {
+    read: jest.fn().mockResolvedValue(JSON.stringify(oldState)),
+    applyChanges,
+  };
+  NativeModules.GrowFamilyPeer = {
+    start: jest.fn().mockResolvedValue(JSON.stringify(endpoint)),
+    request: jest.fn(async (_endpoint: string, raw: string) => {
+      const result = serveFamily(host, JSON.parse(raw), Date.now());
+      host = result.data;
+      return JSON.stringify(result.response);
+    }),
+    stop: jest.fn(), pause: jest.fn(), reply: jest.fn(),
+  };
+  let screen: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await ReactTestRenderer.act(async () => { screen = ReactTestRenderer.create(<App />); });
+    const press = (label: string) => ReactTestRenderer.act(async () => {
+      await findPressable(screen!.root, label)!.props.onPress();
+    });
+    await press('我的');
+    await press('家庭组');
+    await press('合并档案与旧记录');
+    expect(findPressable(screen!.root, '合并档案与旧记录')).toBeUndefined();
+    expect(host.babies).toEqual([shared]);
+    expect(host.events).toEqual([{ ...event, babyId: shared.id }]);
+    expect(host.settings[0].familyHost?.dayImports?.flatMap(batch => batch.days)).toEqual([]);
+    expect(applyChanges.mock.calls.flatMap(([raw]) => JSON.parse(raw))).toContainEqual({
+      table: 'babies', id: local.id,
+    });
+  } finally {
+    await ReactTestRenderer.act(async () => screen?.unmount());
+    delete NativeModules.GrowFamilyPeer;
+  }
+});
 
 test('day review aligns records and confirms or changes a whole-day choice', async () => {
   const date = dateKey();
@@ -697,7 +770,7 @@ test('administrator saves wake members once, without discovery or echoing a comp
   }
 });
 
-test('an offline departure survives restart and updates the administrator roster', async () => {
+test('dismissing an offline departure notice keeps delivery queued across restart', async () => {
   jest.useFakeTimers();
   const previousAppState = AppState.currentState;
   AppState.currentState = 'active';
@@ -818,11 +891,22 @@ test('an offline departure survives restart and updates the administrator roster
     expect(deviceSettings.familyDepartures).toMatchObject([
       { action: 'leave', member: { memberId } },
     ]);
+    expect(findPressable(screen!.root, '关闭家庭变更提示')).toBeDefined();
+    await press('关闭家庭变更提示');
+    expect(findPressable(screen!.root, '关闭家庭变更提示')).toBeUndefined();
+    expect(deviceSettings.familyDepartures).toMatchObject([
+      { action: 'leave', member: { memberId }, noticeDismissed: true },
+    ]);
     expect(admin.settings[0].familyHost?.members).toHaveLength(1);
     await ReactTestRenderer.act(async () => screen?.unmount());
     screen = undefined;
-    online = true;
     await launch();
+    await press('我的');
+    expect(findPressable(screen!.root, '关闭家庭变更提示')).toBeUndefined();
+    online = true;
+    await ReactTestRenderer.act(async () => {
+      DeviceEventEmitter.emit('growFamilyWifiAvailable');
+    });
     expect(admin.settings[0].familyHost?.members).toEqual([]);
     expect(deviceSettings.familyDepartures).toBeUndefined();
   } finally {

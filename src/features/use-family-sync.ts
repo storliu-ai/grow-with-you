@@ -15,6 +15,7 @@ import {
   familyChanges,
   familyInviteAvailable,
   legacyFamilyChanges,
+  localFamilyBabies,
   readCaregiverName,
   receiveFamily,
   refreshFromAdministrator,
@@ -672,10 +673,23 @@ export function useFamilySync(
               ? activeGuest.pendingBabyIds
               : undefined,
           });
+          let mergedBabies: Record<string, string> | undefined;
           if (mapping && response.status === 'joined') {
             if (!response.supportsDayImport)
               throw new Error('请管理员更新伴宝成长后，再合并旧记录');
-            const changes = legacyFamilyChanges(sent, activeGuest, mapping);
+            const shared = new Set(response.data.babies.map(baby => baby.id));
+            mergedBabies = Object.fromEntries(localFamilyBabies(sent, activeGuest)
+              .filter(baby =>
+                !shared.has(baby.id) &&
+                shared.has(mapping[baby.id]) &&
+                activeGuest.babyIds.includes(mapping[baby.id]),
+              )
+              .map(baby => [baby.id, mapping[baby.id]]));
+            if (!Object.keys(mergedBabies).length) {
+              setError('宝宝档案已变更，请重新选择合并对象');
+              return;
+            }
+            const changes = legacyFamilyChanges(sent, activeGuest, mergedBabies);
             response = await contact({
               action: 'import',
               member,
@@ -684,23 +698,13 @@ export function useFamilySync(
               changes,
               dayImportId: dayImportId(changes),
             });
-            if (response.status === 'joined') {
-              if (!response.dayImport)
-                throw new Error('旧记录尚未确认收到，请再次合并');
-              setDayImportResult(response.dayImport);
-              const authorized = new Set(
-                response.data.babies.map(baby => baby.id),
-              );
-              guestState = {
-                ...guestState,
-                localBabyIds: activeGuest.localBabyIds.filter(
-                  id => !authorized.has(mapping[id]),
-                ),
-              };
-            }
+            if (response.status === 'joined' && !response.dayImport)
+              throw new Error('旧记录尚未确认收到，请再次合并');
           }
           const received = response;
           let updatedStatus: FamilyGuest['status'] | undefined;
+          let remainingMerge = false;
+          let sendMergedChanges = false;
           await save(data => {
             const currentGuest = data.settings[0]?.familyGuest;
             if (
@@ -714,11 +718,26 @@ export function useFamilySync(
               received,
               Date.now(),
               sent,
+              mergedBabies,
             );
-            updatedStatus = next.settings[0]?.familyGuest?.status;
+            const updatedGuest = next.settings[0]?.familyGuest;
+            updatedStatus = updatedGuest?.status;
+            if (mergedBabies && updatedGuest?.status === 'joined') {
+              remainingMerge = next.babies.some(baby =>
+                Object.prototype.hasOwnProperty.call(mergedBabies, baby.id),
+              );
+              sendMergedChanges = familyChanges(next, updatedGuest).length > 0;
+            }
             return next;
           }, 'administrator');
           administratorOffline.current = false;
+          if (sendMergedChanges) queueGuest();
+          if (remainingMerge) {
+            setError('合并时档案或记录有更新，已保留在本机，请再次合并');
+            return;
+          }
+          if (updatedStatus === 'joined' && received.status === 'joined' && received.dayImport)
+            setDayImportResult(received.dayImport);
           if (received.status === 'removed' && received.confirmDeparture)
             sendDepartures();
           return updatedStatus;
@@ -730,7 +749,7 @@ export function useFamilySync(
           throw failure;
         }
       }, silent),
-    [readCurrent, run, save, sendDepartures],
+    [queueGuest, readCurrent, run, save, sendDepartures],
   );
 
   useEffect(() => {

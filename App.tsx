@@ -60,7 +60,7 @@ import {
   type ChecklistTemplate,
   moveChecklistDates,
 } from './src/domain/child-checklist';
-import { mergeMatchingFamilyDays } from './src/domain/family-sync';
+import { mergeMatchingFamilyDays, withFamilySettings } from './src/domain/family-sync';
 import {
   dateRangeLabel,
   eventInDateRange,
@@ -2843,6 +2843,20 @@ function Workspace() {
                 onOpenPerKindPrecision={() => setDialog({ type: 'precision' })}
                 onOpenData={() => setDialog({ type: 'dataManager' })}
                 onOpenVersion={() => setDialog({ type: 'versionInfo' })}
+                onDismissFamilyNotice={() => {
+                  const shown = new Set(settings.familyDepartures);
+                  commit(value => {
+                    const pending = value.settings[0]?.familyDepartures;
+                    if (!pending?.some(item => shown.has(item) && !item.noticeDismissed)) return value;
+                    return withFamilySettings(value, {
+                      familyDepartures: pending.map(item =>
+                        shown.has(item) && !item.noticeDismissed
+                          ? { ...item, noticeDismissed: true }
+                          : item,
+                      ),
+                    });
+                  });
+                }}
               />
             )}
           </ScrollView>

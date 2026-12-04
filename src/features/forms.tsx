@@ -61,6 +61,7 @@ export function BabyForm({
   });
   const [photoPending, setPhotoPending] = useState(false);
   const [error, setError] = useState('');
+  const requiresName = !initial || !!initial.name?.trim();
   const displayName = nickname.trim() || name.trim() || '宝宝';
   const photo = typeof avatar === 'object' ? avatar.photo : undefined;
   const changeAvatar = (selection: AvatarSelection) => {
@@ -82,8 +83,8 @@ export function BabyForm({
     }
   };
   const save = () => {
-    if (!name.trim() && !nickname.trim()) {
-      return setError('填一个名字或小名就可以');
+    if (!name.trim() && (requiresName || !nickname.trim())) {
+      return setError('请填写宝宝姓名');
     }
     if (!parseDate(birth) || birth > dateKey()) {
       return setError('请输入有效的出生日期，格式如 2026-11-29');
@@ -100,7 +101,14 @@ export function BabyForm({
   };
   return (
     <View style={layout.stack}>
-      <Field label="姓名" value={name} onChangeText={setName} maxLength={40} editable={!saving} />
+      <Field
+        label="姓名"
+        placeholder={requiresName ? '必填' : undefined}
+        value={name}
+        onChangeText={setName}
+        maxLength={40}
+        editable={!saving}
+      />
       <Field
         label="小名"
         value={nickname}

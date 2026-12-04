@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import {
   familyRecordDescription,
   familyChanges,
+  localFamilyBabies,
   matchFamilyBabies,
   readCaregiverName,
   type FamilyGuest,
@@ -20,7 +21,6 @@ import { Button, Card, Field, layout, Words, useTheme } from '../ui/components';
 import { Glyph } from '../ui/icons';
 import { useNotice } from '../ui/notice';
 import { BabyAvatar } from './baby-avatar';
-import { BabyChoice } from './baby-choice';
 import {
   familyInvitationUnavailable,
   type useFamilySync,
@@ -684,21 +684,11 @@ export function JoinedFamily({
   const pendingRecords = pendingChanges.filter(
     change => change.table !== 'babies',
   ).length;
-  const withHistory = new Set(
-    [
-      ...data.events,
-      ...data.measurements,
-      ...data.plans,
-      ...data.reminders,
-    ].map(row => row.babyId),
-  );
-  const local = data.babies.filter(
-    baby => guest.localBabyIds.includes(baby.id) && withHistory.has(baby.id),
-  );
+  const local = localFamilyBabies(data, guest);
   const shared = data.babies.filter(baby => guest.babyIds.includes(baby.id));
   const merge = async (matches: Record<string, string>) => {
     if ((await sync.sync(matches)) === 'joined') {
-      setImportMessage('旧记录已提交。双方都有记录的日期由管理员统一选择。');
+      setImportMessage('宝宝档案已合并。双方都有记录的日期由管理员核对。');
       setMapping(undefined);
     }
   };
@@ -801,26 +791,27 @@ export function JoinedFamily({
       {canImport && (
         <Card style={styles.hubCard}>
           <Words heading strong size={16}>
-            合并旧记录
+            合并宝宝档案
           </Words>
           {mapping ? (
             <>
               <Words muted size={12}>
-                为这些本机宝宝选择对应的家庭档案，或把旧记录留在本机。
+                为这些本机宝宝选择对应的家庭档案，或保留本机档案。
               </Words>
               {local
                 .filter(baby => manual.includes(baby.id))
                 .map(baby => (
                   <View key={baby.id} style={layout.stack}>
                     <Words strong size={13}>
-                      {babyName(baby)} · {baby.birth}
+                      {baby.name?.trim() || babyName(baby)} · {baby.birth}
                     </Words>
                     <View style={layout.wrap}>
                       {shared.map(profile => (
-                        <BabyChoice
+                        <Button
                           key={profile.id}
-                          baby={profile}
+                          label={`${profile.name?.trim() || babyName(profile)} · ${profile.birth}`}
                           selected={mapping[baby.id] === profile.id}
+                          pill
                           onPress={() =>
                             setMapping({ ...mapping, [baby.id]: profile.id })
                           }
@@ -858,10 +849,10 @@ export function JoinedFamily({
           ) : (
             <>
               <Words muted size={12}>
-                按姓名或小名匹配档案，把本机旧记录并进共享家庭。
+                按姓名匹配宝宝。合并后保留家庭档案，本机旧记录也会提交给家庭。
               </Words>
               <Button
-                label="合并旧记录"
+                label="合并档案与旧记录"
                 disabled={sync.busy}
                 onPress={() => {
                   const matches = matchFamilyBabies(local, shared);

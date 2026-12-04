@@ -25,6 +25,7 @@ const paths = {
   vaccine: 'M17 3l4 4m-2-2-4 4m-2-2 4 4m-3-3-8 8v3h3l8-8M6 19l-3 3m7-11 3 3',
   repeat: 'M20 7H7l-3 3m16-3-3-3m-13 13h13l3-3m-16 3 3 3',
   plus: 'M12 5v14M5 12h14',
+  close: 'm6 6 12 12M18 6 6 18',
   check: 'm5 12 4 4L19 6',
   copy: 'M9 9h11v12H9zM15 9V3H4v12h5',
   wifi: 'M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0m-11 4a6 6 0 0 1 8 0m-4 4h.01',

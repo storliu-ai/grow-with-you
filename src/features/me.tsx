@@ -52,6 +52,7 @@ export function MeView({
   onOpenPerKindPrecision,
   onOpenData,
   onOpenVersion,
+  onDismissFamilyNotice,
 }: {
   babies: Baby[];
   activeBaby: Baby;
@@ -79,10 +80,11 @@ export function MeView({
   onOpenPerKindPrecision: () => void;
   onOpenData: () => void;
   onOpenVersion: () => void;
+  onDismissFamilyNotice: () => void;
 }) {
   const theme = useTheme();
   const appVersion = installedAppVersion();
-  const pendingDepartures = settings.familyDepartures?.length ?? 0;
+  const pendingDepartures = settings.familyDepartures?.filter(item => !item.noticeDismissed).length ?? 0;
   const currentAppearance: Appearance = settings.appearance ?? 'system';
 
   const familyGuest = settings.familyGuest;
@@ -130,6 +132,7 @@ export function MeView({
         key={baby.id}
         style={[
           styles.equalCard,
+          hasMore && styles.equalCardThree,
           {
             backgroundColor: selected ? theme.greenSoft : theme.card,
             borderColor: selected ? theme.green : theme.line,
@@ -153,6 +156,7 @@ export function MeView({
           }
           style={({ pressed }) => [
             styles.equalCardBody,
+            hasMore && styles.equalCardBodyThree,
             { opacity: pressed && !selected ? 0.78 : 1 },
           ]}
         >
@@ -171,6 +175,7 @@ export function MeView({
               <View
                 style={[
                   styles.avatarCheck,
+                  hasMore && styles.avatarCheckThree,
                   {
                     backgroundColor: theme.green,
                     borderColor: theme.greenSoft,
@@ -179,22 +184,22 @@ export function MeView({
               >
                 <Glyph
                   name="check"
-                  size={10}
+                  size={hasMore ? 9 : 10}
                   color={theme.onGreen}
                 />
               </View>
             )}
           </View>
-          <View style={styles.equalTextBlock}>
+          <View style={[styles.equalTextBlock, hasMore && styles.equalTextBlockThree]}>
             <Words
               strong
-              size={15}
+              size={hasMore ? 13.5 : 15}
               color={selected ? theme.green : theme.ink}
               numberOfLines={1}
             >
               {name}
             </Words>
-            <Words muted size={12} numberOfLines={1}>
+            <Words muted size={hasMore ? 11.5 : 12} numberOfLines={1}>
               {ageLabel(baby.birth, today, 'short')}
             </Words>
           </View>
@@ -207,6 +212,7 @@ export function MeView({
           onPress={() => onEditBaby(baby)}
           style={({ pressed }) => [
             styles.cardEditBtn,
+            hasMore && styles.cardEditBtnThree,
             {
               backgroundColor: selected ? theme.card : theme.surfaceSoft,
               opacity: pressed ? 0.68 : 1,
@@ -215,7 +221,7 @@ export function MeView({
         >
           <Glyph
             name="edit"
-            size={12.5}
+            size={hasMore ? 11.5 : 12.5}
             color={selected ? theme.green : theme.muted}
           />
         </Pressable>
@@ -229,6 +235,8 @@ export function MeView({
       accessibilityLabel={`切换宝宝，另有 ${hiddenBabyCount} 位`}
       onPress={onOpenBabyPicker}
       style={({ pressed }) => [
+        styles.equalCard,
+        styles.equalCardThree,
         styles.moreBabyCard,
         {
           backgroundColor: theme.tinted,
@@ -237,13 +245,19 @@ export function MeView({
         },
       ]}
     >
-      <View style={[styles.moreAvatarCircle, { backgroundColor: theme.card }]}>
-        <Words strong size={12} color={theme.green}>+{hiddenBabyCount}</Words>
+      <View style={[styles.equalCardBody, styles.equalCardBodyThree]}>
+        <View style={[styles.moreAvatarCircle, { backgroundColor: theme.card, borderColor: theme.line }]}>
+          <Words strong size={15.5} color={theme.green}>+{hiddenBabyCount}</Words>
+        </View>
+        <View style={styles.equalTextBlockThree}>
+          <Words strong size={13.5} color={theme.green} numberOfLines={1}>
+            更多宝宝
+          </Words>
+          <Words muted size={11.5} numberOfLines={1}>
+            共 {babies.length} 位 ›
+          </Words>
+        </View>
       </View>
-      <View style={layout.grow}>
-        <Words strong size={13} color={theme.green}>更多宝宝</Words>
-      </View>
-      <Words strong size={17} color={theme.green}>›</Words>
     </Pressable>
   );
 
@@ -353,12 +367,10 @@ export function MeView({
             </Pressable>
           </Card>
         ) : (
-          <>
-            <View style={styles.equalRow}>
-              {visibleBabies.map(renderEqualBabyCard)}
-            </View>
+          <View style={[styles.equalRow, hasMore && styles.equalRowThree]}>
+            {visibleBabies.map(renderEqualBabyCard)}
             {hasMore && renderMoreBabyCard()}
-          </>
+          </View>
         )}
       </View>
 
@@ -750,8 +762,20 @@ export function MeView({
       </Card>
       {!!pendingDepartures && (
         <Card tone="cream">
-          <Words strong size={13}>有 {pendingDepartures} 条家庭变更通知待送达</Words>
-          <Words muted size={12}>请双方连同一 Wi-Fi 并打开伴宝成长。</Words>
+          <View style={layout.row}>
+            <View style={styles.familyNoticeText}>
+              <Words strong size={13}>有 {pendingDepartures} 条家庭变更通知待送达</Words>
+              <Words muted size={12}>请双方连同一 Wi-Fi 并打开伴宝成长。</Words>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="关闭家庭变更提示"
+              onPress={onDismissFamilyNotice}
+              style={({ pressed }) => [styles.dismissFamilyNotice, { opacity: pressed ? 0.55 : 1 }]}
+            >
+              <Glyph name="close" size={18} color={theme.muted} />
+            </Pressable>
+          </View>
         </Card>
       )}
     </View>
@@ -759,6 +783,8 @@ export function MeView({
 }
 
 const styles = StyleSheet.create({
+  familyNoticeText: { flex: 1, gap: 8 },
+  dismissFamilyNotice: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   familySummaryRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 7, rowGap: 3, marginTop: 3 },
   sharedBabyAvatars: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 3 },
   sharedBabyAvatar: { borderRadius: 14, padding: 1 },
@@ -790,6 +816,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   equalRow: { flexDirection: 'row', gap: 10 },
+  equalRowThree: { gap: 8 },
   equalCard: {
     flex: 1,
     minWidth: 0,
@@ -797,16 +824,8 @@ const styles = StyleSheet.create({
     borderRadius: 17,
     position: 'relative',
   },
-  moreBabyCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    minHeight: 42,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderWidth: 1,
-    borderRadius: 14,
-  },
+  equalCardThree: { borderRadius: 15 },
+  moreBabyCard: { borderStyle: 'dashed' },
   activeCardShadow: {
     boxShadow: '0 6px 16px #23614C1A',
   },
@@ -822,6 +841,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     gap: 8,
   },
+  equalCardBodyThree: {
+    flexDirection: 'column',
+    justifyContent: 'center',
+    minHeight: 92,
+    paddingVertical: 9,
+    paddingHorizontal: 6,
+    gap: 2,
+  },
   avatarStage: { position: 'relative', padding: 2, borderRadius: 24 },
   avatarCheck: {
     position: 'absolute',
@@ -834,10 +861,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  avatarCheckThree: { width: 17, height: 17, borderRadius: 9 },
   equalTextBlock: {
     flex: 1,
     minWidth: 0,
     paddingRight: 18,
+    gap: 2,
+  },
+  equalTextBlockThree: {
+    flex: 0,
+    marginTop: 4,
+    paddingRight: 0,
+    alignItems: 'center',
+    maxWidth: '100%',
     gap: 2,
   },
   cardEditBtn: {
@@ -850,11 +886,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  cardEditBtnThree: { top: 6, right: 6, width: 24, height: 24, borderRadius: 12 },
   moreAvatarCircle: {
-    minWidth: 26,
-    height: 26,
-    paddingHorizontal: 5,
-    borderRadius: 13,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
