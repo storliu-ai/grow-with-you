@@ -1,6 +1,27 @@
 # 伴宝成长
 
-`grow-with-you` 是伴宝成长的 React Native + TypeScript Android 工程。
+伴宝成长是一款 Android 宝宝照护记录 App。可以快速记录喂养、睡眠和换尿布，回看照护时间线和趋势，也可以邀请家人加入家庭组，通过同一 Wi-Fi 加密同步共享宝宝的记录。项目使用 React Native + TypeScript 开发。
+
+[下载最新版 Android APK](https://github.com/storliu-ai/grow-with-you/releases/latest) · [本地开发](#本地开发)
+
+## 界面与交互
+
+以下为 Android 1.0.3 的实际界面，使用虚构档案和演示记录。点击截图可查看大图。
+
+| 今日照护 | 快速记喂养 |
+| :---: | :---: |
+| <a href="docs/screenshots/home.jpg"><img src="docs/screenshots/home.jpg" width="220" alt="首页显示宝宝待办、今日奶量、睡眠和尿布信息"></a> | <a href="docs/screenshots/feeding.jpg"><img src="docs/screenshots/feeding.jpg" width="220" alt="喂养面板显示奶量刻度、快捷选项和保存按钮"></a> |
+| 首页汇总当天照护，底部可快速记录。 | 点选常用奶量，也可拖动刻度或输入精确数值。 |
+
+| 家庭组同步 | 夜间睡眠计时 |
+| :---: | :---: |
+| <a href="docs/screenshots/family-sync.jpg"><img src="docs/screenshots/family-sync.jpg" width="220" alt="家庭组显示共享宝宝、同 Wi-Fi 自动同步、成员列表和邀请家人入口"></a> | <a href="docs/screenshots/sleep.jpg"><img src="docs/screenshots/sleep.jpg" width="220" alt="夜间模式显示睡眠计时、结束按钮和夜奶入口"></a> |
+| 邀请家人加入，查看共享宝宝、家庭成员和同步状态。 | 点「睡着了」开始计时，醒来时一键结束。 |
+
+| 照护时间线 | 照护洞察 |
+| :---: | :---: |
+| <a href="docs/screenshots/timeline.jpg"><img src="docs/screenshots/timeline.jpg" width="220" alt="按日期、类别和时段查看照护记录，可在空白时段补记"></a> | <a href="docs/screenshots/insights.jpg"><img src="docs/screenshots/insights.jpg" width="220" alt="洞察页显示近七天照护日均、奶量图表和每日明细"></a> |
+| 按日期和类型筛选，在空白时段补记。 | 查看奶量和睡眠趋势，点进某天看明细。 |
 
 ## 本地开发
 
