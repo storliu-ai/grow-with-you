@@ -22,7 +22,9 @@ import {
   type Baby,
   type CareEvent,
   type Data,
+  type Reminder,
 } from '../src/domain/records';
+import { pendingSupplement, supplementRingsOnDevice } from '../src/domain/supplement';
 
 const token = 'i'.repeat(43);
 const memberId = 'm'.repeat(43);
@@ -88,6 +90,42 @@ function guest(localBabyIds: string[] = []): FamilyGuest {
     localBabyIds,
   };
 }
+
+test('a new family member receives a supplement silently and can sync its completion', () => {
+  const administrator = host();
+  const reminder: Reminder = {
+    id: 'supplement-shared',
+    babyId: 'shared',
+    title: '补奶提醒',
+    supplement: {
+      at: 1790000000000,
+      token: 'shared-schedule',
+      deviceId: 'owner-phone',
+      mode: 'alarm',
+      expectedAmount: 60,
+      feedId: 'family-milk',
+    },
+  };
+  administrator.reminders = [
+    reminder,
+    { ...reminder, id: 'supplement-private', babyId: 'private' },
+  ];
+  const snapshot = serveFamily(administrator, { action: 'sync', member, changes: [] }, 1).response;
+  const device = receiveFamily(emptyData, guest(), snapshot, 1);
+  expect(device.reminders).toEqual([reminder]);
+  const pending = device.reminders.find(pendingSupplement);
+  expect(pending).toBeDefined();
+  expect(supplementRingsOnDevice({
+    deviceId: 'new-phone', notifications: true, exactAlarms: true,
+  }, pending)).toBe(false);
+  const complete = { ...reminder, completed: true };
+  const updated = serveFamily(administrator, {
+    action: 'sync',
+    member,
+    changes: familyChanges({ ...device, reminders: [complete] }, device.settings[0].familyGuest!),
+  }, 2);
+  expect(updated.data.reminders.find(row => row.id === reminder.id)).toEqual(complete);
+});
 
 test('an approved member can share a new baby and its offline records in one sync', () => {
   const administrator = host();

@@ -99,6 +99,18 @@ export interface Reminder {
   note?: string;
   completed?: boolean;
   notification?: { daysBefore: number; minute: number };
+  supplement?: SupplementSchedule;
+}
+
+export type SupplementMode = 'notification' | 'alarm';
+
+export interface SupplementSchedule {
+  at: number;
+  token: string;
+  deviceId: string;
+  mode: SupplementMode;
+  feedId?: string;
+  expectedAmount?: number;
 }
 
 export interface CareEvent {
@@ -116,6 +128,7 @@ export interface CareEvent {
   estimatedDuration?: boolean;
   running?: boolean;
   amount?: number;
+  supplement?: { feedId?: string };
   planAmount?: number;
   planId?: string;
   planDate?: string;
@@ -171,6 +184,7 @@ export interface Settings {
   familyGuest?: FamilyGuest;
   appearance?: Appearance;
   lastFeedKind?: Kind;
+  supplementMode?: SupplementMode;
 }
 
 export interface Data {

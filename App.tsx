@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AppState,
   BackHandler,
@@ -6,6 +6,8 @@ import {
   Keyboard,
   Linking,
   NativeModules,
+  PermissionsAndroid,
+  Platform,
   Pressable,
   ScrollView,
   StatusBar,
@@ -55,7 +57,17 @@ import {
   type Plan,
   type Reminder,
   type Settings,
+  type SupplementMode,
 } from './src/domain/records';
+import {
+  pendingSupplement,
+  readSupplementLink,
+  supplementRingsOnDevice,
+  supplementTime,
+  supplementTitle,
+  type SupplementDevice,
+  type SupplementReminder,
+} from './src/domain/supplement';
 import {
   isUnplannedChecklistRecommendation,
   type ChecklistTemplate,
@@ -137,6 +149,7 @@ import {
   type StatisticsSelection,
 } from './src/features/statistics';
 import { DateCalendar } from './src/features/date-calendar';
+import { SupplementReminderForm, SupplementReminderRow } from './src/features/supplement-reminder';
 import { TimeRange } from './src/features/time-range';
 import { Timeline, WeekStrip } from './src/features/timeline';
 import {
@@ -147,7 +160,11 @@ import {
   readData,
   readLicenses,
   restoreBackup,
-  setPickerAppearance,
+  openSupplementAlarmSettings,
+  openSupplementFullScreenSettings,
+  setSupplementEnabled,
+  stopSupplementAlarm,
+  supplementDevice,
 } from './src/storage/local';
 import {
   Button,
@@ -184,6 +201,20 @@ const kindList = Object.keys(kinds) as Kind[];
 const quickUndoDuration = 3500;
 const daylightTheme = createDaylightGlassTheme(lightTheme);
 const bambooGlassTheme = createDaylightGlassTheme(pandaBambooTheme);
+const recommendationColors = {
+  light: {
+    background: '#FBE4DD',
+    border: '#EAC4B9',
+    selected: '#C46854',
+    ink: '#9C4434',
+  },
+  dark: {
+    background: '#51332E',
+    border: '#82544A',
+    selected: '#D39180',
+    ink: '#F4C0B3',
+  },
+};
 const recordPeriods = { day: '今天', week: '近 7 天', month: '近一月' } as const;
 type RecordPeriod = keyof typeof recordPeriods;
 type HeaderMenu = {
@@ -220,7 +251,8 @@ type Dialog =
   | { type: 'familyGroup'; page?: 'create' | 'invite' | 'shareInvite' | 'review' | 'settings'; reviewHistory?: boolean; addingBaby?: boolean }
   | { type: 'joinFamily'; invitationCode?: string }
   | { type: 'batchEdit'; ids: string[] }
-  | { type: 'quickFeed'; date: string; members?: Baby[] }
+  | { type: 'quickFeed'; date: string; members?: Baby[]; supplementId?: string; supplementToken?: string; babyId?: string; editSupplement?: boolean }
+  | { type: 'supplement'; id: string; token: string }
   | { type: 'milkSlots'; target: Target & { slot: number }; kind: MilkKind }
   | { type: 'milkRecords'; date: string }
   | {
@@ -333,6 +365,17 @@ function Workspace() {
   const workspace = useRef<React.ElementRef<typeof SafeAreaView>>(null);
   const [recordPeriod, setRecordPeriod] = useState<RecordPeriod>('day');
   const [dialog, setDialog] = useState<Dialog>();
+  const [supplementFooter, setSupplementFooter] =
+    useState<{ dialog: Dialog; content: ReactNode }>();
+  const changeSupplementFooter = useCallback((content?: ReactNode) => {
+    setSupplementFooter(current => {
+      if (dialog?.type === 'quickFeed' && content) return { dialog, content };
+      return current?.dialog === dialog ? undefined : current;
+    });
+  }, [dialog]);
+  const [supplementPhone, setSupplementPhone] = useState<SupplementDevice>();
+  const [supplementLink, setSupplementLink] = useState<ReturnType<typeof readSupplementLink>>();
+  const changingSupplementPhone = useRef(false);
   const [diagnosticsEnabled, setDiagnosticsEnabled] = useState(false);
   const meScroll = useRef<ScrollView>(null);
   const revealFamilyLog = useRef(false);
@@ -400,17 +443,26 @@ function Workspace() {
   }, []);
 
   useEffect(() => {
+    let mounted = true;
     load();
+    const refreshSupplementPhone = () => supplementDevice().then(device => {
+      if (mounted) setSupplementPhone(device);
+    }).catch(() => {});
+    refreshSupplementPhone();
     const interval = setInterval(() => setNow(new Date()), 15000);
     const sub = AppState.addEventListener('change', state => {
       if (state === 'active') {
         setNow(new Date());
+        refreshSupplementPhone();
       }
     });
+    const focus = AppState.addEventListener('focus', refreshSupplementPhone);
     return () => {
+      mounted = false;
       clearInterval(interval);
       clearTimeout(flashTimeout.current);
       sub.remove();
+      focus.remove();
     };
   }, [load]);
 
@@ -537,8 +589,14 @@ function Workspace() {
   useEffect(() => {
     let active = true;
     const openInvitation = (url: string | null) => {
+      if (!active) return;
+      const supplement = readSupplementLink(url);
+      if (supplement) {
+        setSupplementLink(supplement);
+        return;
+      }
       const invitationCode = url && readFamilyInvitationLink(url);
-      if (active && invitationCode) {
+      if (invitationCode) {
         setDialog({ type: 'joinFamily', invitationCode });
       }
     };
@@ -553,9 +611,6 @@ function Workspace() {
   const pandaBamboo = appearance === 'pandaBamboo';
   const dark = appearance === 'dark' || (appearance === 'system' && systemDark);
   const theme = pandaBamboo ? pandaBambooTheme : dark ? darkTheme : lightTheme;
-  useEffect(() => {
-    setPickerAppearance(pandaBamboo ? 'pandaBamboo' : dark ? 'dark' : 'light');
-  }, [dark, pandaBamboo]);
   if (!dark) {
     lastLightAppearance.current = appearance;
   }
@@ -656,6 +711,7 @@ function Workspace() {
     dark && tab === '首页' && (groupCare ? groupSleeping : !!running);
   const glassRoot = !!baby && !dark && tab !== '宝宝待办';
   const glassTheme = pandaBamboo ? bambooGlassTheme : daylightTheme;
+  const recommendationColor = recommendationColors[dark ? 'dark' : 'light'];
   const screenTheme = nightSleep
     ? nightSleepTheme
     : glassRoot
@@ -679,10 +735,31 @@ function Workspace() {
   const babyNames = new Map(
     state.babies.map(profile => [profile.id, babyName(profile)]),
   );
+  const supplements = state.reminders.filter(pendingSupplement);
+  const dialogSupplement = dialog?.type === 'supplement'
+    ? supplements.find(item => item.id === dialog.id && item.supplement.token === dialog.token)
+    : dialog?.type === 'quickFeed' && dialog.supplementId
+    ? supplements.find(item => item.id === dialog.supplementId && item.supplement.token === dialog.supplementToken)
+    : undefined;
+  const quickFeedBaby = dialog?.type === 'quickFeed' && dialog.babyId
+    ? state.babies.find(profile => profile.id === dialog.babyId)
+    : baby;
+  const activeSupplement = supplements.find(item => item.babyId === quickFeedBaby?.id);
+  const feedingSupplement = dialog?.type === 'quickFeed' && dialog.supplementId ? dialogSupplement : activeSupplement;
+  const supplementBabyIds = new Set(members?.map(member => member.id) ?? [baby?.id]);
+  const homeSupplement = supplements
+    .filter(item => supplementBabyIds.has(item.babyId))
+    .sort((a, b) => {
+      const aDue = a.supplement.at <= now.getTime();
+      const bDue = b.supplement.at <= now.getTime();
+      return Number(aDue) - Number(bDue) ||
+        (aDue ? b.supplement.at - a.supplement.at : a.supplement.at - b.supplement.at);
+    })[0];
+  const supplementEnabled = supplementRingsOnDevice(supplementPhone, homeSupplement);
   const sortedReminders = state.reminders
     .filter(
       item =>
-        babyNames.has(item.babyId) && !isUnplannedChecklistRecommendation(item),
+        !item.supplement && babyNames.has(item.babyId) && !isUnplannedChecklistRecommendation(item),
     )
     .sort(
       (first, second) =>
@@ -828,6 +905,195 @@ function Workspace() {
     changeSettings({ active: id, activeGroup: undefined });
   const selectGroup = (id: string) => changeSettings({ activeGroup: id });
 
+  const supplementPermission = async (mode: SupplementMode) => {
+    const device = await supplementDevice();
+    if (!device) return false;
+    const permission = PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS;
+    const granted = device.notifications || (Platform.OS === 'android' &&
+      Number(Platform.Version) >= 33 &&
+      await PermissionsAndroid.request(permission) === PermissionsAndroid.RESULTS.GRANTED);
+    if (!granted) {
+      showNotice('开启系统通知', '允许通知后可在这台手机收到补奶提醒。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去设置', onPress: () => Linking.openSettings().catch(() => notify('无法打开系统设置')) },
+      ]);
+      return false;
+    }
+    if (mode === 'alarm' && !device.exactAlarms) {
+      showNotice('允许设置闹钟', '开启系统的「闹钟和提醒」权限后，返回保存补奶闹钟。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去设置', onPress: () => openSupplementAlarmSettings().catch(() => notify('无法打开闹钟设置')) },
+      ]);
+      return false;
+    }
+    return true;
+  };
+
+  const toggleSupplementPhone = async (enabled: boolean) => {
+    if (changingSupplementPhone.current) return;
+    changingSupplementPhone.current = true;
+    try {
+      if (enabled) {
+        const mode = supplements.some(item => item.supplement.at > Date.now() && item.supplement.mode === 'alarm')
+          ? 'alarm' : 'notification';
+        if (!await supplementPermission(mode)) return;
+      }
+      const updated = await setSupplementEnabled(enabled);
+      if (updated) setSupplementPhone(updated);
+    } catch {
+      notify('本机提醒设置未保存，请重试');
+    } finally {
+      changingSupplementPhone.current = false;
+    }
+  };
+
+  const saveSupplement = async (
+    profile: Baby,
+    at: number,
+    mode: SupplementMode,
+    existing: SupplementReminder | undefined,
+    amount: number | undefined,
+    event: CareEvent | undefined,
+  ) => {
+    if (!supplementPhone || (!existing && !event) || at <= Date.now()) return false;
+    if (supplementRingsOnDevice(supplementPhone, existing) && !await supplementPermission(mode)) return false;
+    let saved = false;
+    let changed = false;
+    await commit(value => {
+      const id = existing?.id ?? `supplement-${profile.id}`;
+      const currentReminder = value.reminders.find(item => item.id === id);
+      const baby = value.babies.find(item => item.id === profile.id);
+      if (!baby || (event && !kindAvailable(event.kind, baby.birth, event.date))) return value;
+      if (existing && (!currentReminder || !pendingSupplement(currentReminder) ||
+        currentReminder.supplement.token !== existing.supplement.token)) return value;
+      if (!existing && currentReminder && pendingSupplement(currentReminder)) return value;
+      const feed = event ? withEstimate(event, mergeEstimate(event, value.events)) : undefined;
+      const reminder: SupplementReminder = {
+        id,
+        babyId: profile.id,
+        title: supplementTitle,
+        supplement: {
+          at,
+          mode,
+          token: newId(),
+          feedId: existing ? existing.supplement.feedId : feed?.id,
+          expectedAmount: existing ? amount : undefined,
+          deviceId: existing?.supplement.deviceId ?? supplementPhone.deviceId,
+        },
+      };
+      changed = true;
+      return {
+        ...value,
+        events: feed ? put(value.events, feed) : value.events,
+        reminders: put(value.reminders, reminder),
+        settings: [{
+          ...defaultSettings,
+          ...value.settings[0],
+          ...(feed && { lastFeedKind: feed.kind }),
+          supplementMode: mode,
+        }],
+      };
+    }, () => {
+      if (!changed) return;
+      saved = true;
+      setNow(new Date());
+      setDialog(active => active === dialog ? undefined : active);
+      notify(`${event ? '已记录喂养 · ' : ''}已设 ${supplementTime(at)} 补奶提醒`);
+    });
+    return saved;
+  };
+
+  const finishSupplement = useCallback(async (reminder: SupplementReminder, completed: boolean) => {
+    let saved = false;
+    let changed = false;
+    await commit(value => {
+      const latest = value.reminders.find(item => item.id === reminder.id);
+      if (!latest || !pendingSupplement(latest) || latest.supplement.token !== reminder.supplement.token) return value;
+      changed = true;
+      return {
+        ...value,
+        reminders: completed
+          ? put(value.reminders, { ...latest, completed: true })
+          : value.reminders.filter(item => item.id !== latest.id),
+      };
+    }, () => {
+      saved = changed;
+      if (saved) notify(
+        completed
+          ? '已补完'
+          : reminder.supplement.at > Date.now()
+          ? '已取消补奶提醒'
+          : '已关闭补奶提醒',
+      );
+    });
+    return saved;
+  }, [commit, notify]);
+
+  const openSupplement = (reminder: SupplementReminder) =>
+    setDialog({ type: 'quickFeed', date: dateKey(), babyId: reminder.babyId, editSupplement: true });
+
+  const snoozeSupplement = useCallback(async (reminder: SupplementReminder) => {
+    let changed = false;
+    await commit(value => {
+      const latest = value.reminders.find(item => item.id === reminder.id);
+      if (!latest || !pendingSupplement(latest) || latest.supplement.token !== reminder.supplement.token) return value;
+      changed = true;
+      return {
+        ...value,
+        reminders: put(value.reminders, {
+          ...latest,
+          supplement: { ...latest.supplement, at: Date.now() + 10 * 60000, token: newId() },
+        }),
+      };
+    }, () => {
+      if (changed) {
+        setNow(new Date());
+        setDialog(undefined);
+        notify('补奶提醒已延后 10 分钟');
+      }
+    });
+  }, [commit, notify]);
+
+  useEffect(() => {
+    if (!data || !supplementLink) return;
+    setSupplementLink(undefined);
+    const reminder = data.reminders.find(item => item.id === supplementLink.id);
+    if (!reminder || !pendingSupplement(reminder) || reminder.supplement.token !== supplementLink.token) return;
+    setEditor(undefined);
+    setTab('首页');
+    if (supplementLink.action === 'complete') {
+      setDialog(undefined);
+      finishSupplement(reminder, true);
+    } else if (supplementLink.action === 'details') {
+      setDialog({ type: 'quickFeed', date: dateKey(), babyId: reminder.babyId, editSupplement: true });
+    } else {
+      setDialog(supplementLink.action === 'alarm'
+        ? { type: 'supplement', id: reminder.id, token: reminder.supplement.token }
+        : { type: 'quickFeed', date: dateKey(), supplementId: reminder.id,
+            supplementToken: reminder.supplement.token, babyId: reminder.babyId });
+    }
+  }, [data, finishSupplement, supplementLink]);
+
+  useEffect(() => {
+    const snoozes = supplementPhone?.snoozes;
+    if (!data || !snoozes?.length) return;
+    const pending = new Map(snoozes.filter(item => item.at > Date.now()).map(item => [item.id, item]));
+    if (!data.reminders.some(item => pendingSupplement(item) &&
+      pending.get(item.id)?.token === item.supplement.token)) return;
+    commit(value => {
+      const reminders = value.reminders.map(item => {
+        const snoozed = pending.get(item.id);
+        if (!snoozed || !pendingSupplement(item) || item.supplement.token !== snoozed.token) return item;
+        return { ...item, supplement: { ...item.supplement, at: snoozed.at, token: newId() } };
+      });
+      return { ...value, reminders };
+    }, () => supplementDevice().then(setSupplementPhone).catch(() => {}));
+  }, [commit, data, supplementPhone?.snoozes]);
+
+  useEffect(() => {
+    if (dialog?.type === 'supplement' && !dialogSupplement) setDialog(undefined);
+  }, [dialog, dialogSupplement]);
+
   const toggleNightMode = () => {
     if (dark) {
       const target =
@@ -944,18 +1210,21 @@ function Workspace() {
       rapid = false,
       rememberFeedKind = false,
       confirmation,
+      supplement,
     }: {
       after?: () => void;
       merge?: boolean;
       rapid?: boolean;
       rememberFeedKind?: boolean;
       confirmation?: string;
+      supplement?: SupplementReminder;
     } = {},
   ) {
     let savedEvent = event;
     let undo: (() => void) | undefined;
     let merged = false;
     let blocked = false;
+    let supplementCompleted = false;
     return commit(
       value => {
         const previous = value.events.find(item => item.id === event.id);
@@ -977,7 +1246,15 @@ function Workspace() {
         const estimate =
           !previous && merge ? mergeEstimate(event, value.events) : undefined;
         merged = !!estimate;
-        const saved = withEstimate(event, estimate);
+        const candidate = supplement && value.reminders.find(item => item.id === supplement.id);
+        const linkedReminder = candidate && pendingSupplement(candidate) &&
+          candidate.babyId === event.babyId && candidate.supplement.token === supplement?.supplement.token
+          ? candidate : undefined;
+        const saved = withEstimate(linkedReminder ? {
+          ...event,
+          supplement: { feedId: linkedReminder.supplement.feedId },
+        } : event, estimate);
+        supplementCompleted = !!linkedReminder;
         savedEvent = saved;
         undo = () =>
           commit(
@@ -986,9 +1263,13 @@ function Workspace() {
               const restored = original
                 ? put(latest.events, original)
                 : latest.events.filter(item => item.id !== saved.id);
+              const completed = linkedReminder && latest.reminders.find(item => item.id === linkedReminder.id);
               return {
                 ...latest,
                 events: estimate ? put(restored, event) : restored,
+                reminders: linkedReminder && completed?.completed &&
+                  completed.supplement?.token === linkedReminder.supplement.token
+                  ? put(latest.reminders, linkedReminder) : latest.reminders,
               };
             },
             () => notify('已撤销'),
@@ -996,6 +1277,8 @@ function Workspace() {
         return {
           ...value,
           events: put(value.events, saved),
+          reminders: linkedReminder
+            ? put(value.reminders, { ...linkedReminder, completed: true }) : value.reminders,
           settings: rememberFeedKind
             ? [
                 {
@@ -1032,7 +1315,7 @@ function Workspace() {
           NativeModules.GrowLocalData?.confirmCareRecord?.();
         }
         notify(
-          label ? `${text} · ${label}` : text,
+          [text, label, supplementCompleted ? '补奶提醒已取消' : undefined].filter(Boolean).join(' · '),
           undo,
           milk ? () => openRecord(savedEvent) : undefined,
           rapid && !merged ? quickUndoDuration : 3000,
@@ -1041,13 +1324,14 @@ function Workspace() {
     );
   }
 
-  async function saveFeedingEvent(event: CareEvent, rememberKind: boolean) {
+  async function saveFeedingEvent(event: CareEvent, rememberKind: boolean, supplement?: SupplementReminder) {
     let saved = false;
     await saveEvent(event, {
-      merge: rememberKind,
+      merge: rememberKind && !supplement,
       rapid: rememberKind,
       rememberFeedKind: rememberKind,
       confirmation: rememberKind ? undefined : '已更新奶量',
+      supplement,
       after: () => {
         saved = true;
         setDialog(active => {
@@ -1431,6 +1715,7 @@ function Workspace() {
         events: put(value.events, { ...event, deleted: true }),
       }),
       () => {
+        setNow(new Date());
         setEditor(undefined);
         notify('已删除', () =>
           commit(
@@ -1438,7 +1723,10 @@ function Workspace() {
               ...value,
               events: put(value.events, event),
             }),
-            () => notify('已撤销'),
+            () => {
+              setNow(new Date());
+              notify('已撤销');
+            },
           ),
         );
       },
@@ -2420,7 +2708,19 @@ function Workspace() {
                   onOpenBabyMenu={anchor => openHeaderMenu('baby', anchor)}
                   onToggleNight={toggleNightMode}
                   onOpenReminders={() => showReminders('首页')}
+                  supplementEnabled={supplementEnabled}
+                  onToggleSupplement={supplementPhone ? () => toggleSupplementPhone(!supplementEnabled) : undefined}
                 />
+                {homeSupplement ? (
+                  <SupplementReminderRow
+                    reminder={homeSupplement}
+                    now={now.getTime()}
+                    enabled={supplementEnabled}
+                    baby={members ? babyNames.get(homeSupplement.babyId) : undefined}
+                    onOpen={() => openSupplement(homeSupplement)}
+                    onEnable={() => toggleSupplementPhone(true)}
+                  />
+                ) : null}
                 {!nightSleep && !groupSleeping && (
                   <TodayReminders
                     groups={homeReminderGroups}
@@ -2831,16 +3131,16 @@ function Workspace() {
                       style={({ pressed }) => [
                         styles.recommendationTab,
                         {
-                          backgroundColor: theme.lilac,
+                          backgroundColor: recommendationColor.background,
                           borderColor:
                             reminderTab === 'recommendations'
-                              ? theme.plum
-                              : theme.lilacBorder,
+                              ? recommendationColor.selected
+                              : recommendationColor.border,
                           opacity: pressed ? 0.78 : 1,
                         },
                       ]}
                     >
-                      <Words strong size={13} color={theme.plum}>
+                      <Words strong size={13} color={recommendationColor.ink}>
                         0–6 岁推荐
                       </Words>
                     </Pressable>
@@ -2908,6 +3208,8 @@ function Workspace() {
                 onOpenPerKindPrecision={() => setDialog({ type: 'precision' })}
                 onOpenData={() => setDialog({ type: 'dataManager' })}
                 onOpenVersion={() => setDialog({ type: 'versionInfo' })}
+                supplementEnabled={supplementEnabled}
+                onToggleSupplement={supplementPhone ? toggleSupplementPhone : undefined}
                 familyDiagnosticsEnabled={diagnosticsEnabled}
                 onTapVersionNumber={() => tapVersionNumber(false)}
                 onFamilyDiagnosticsLayout={() => {
@@ -3361,41 +3663,95 @@ function Workspace() {
         </Sheet>
       )}
 
-      {dialog?.type === 'quickFeed' && baby && (
+      {dialog?.type === 'quickFeed' && quickFeedBaby && (
         <Theme.Provider value={dark ? theme : glassTheme}>
           <Sheet
-            title={dialog.members ? '记喂养' : `记喂养 · ${babyName(baby)}`}
+            title={dialog.members ? '记喂养' : `记喂养 · ${babyName(quickFeedBaby)}`}
             headerBadge={
               dialog.members && <ScopeChip members={dialog.members} />
             }
             compactHeader={!dark || !!dialog.members}
+            footer={supplementFooter?.dialog === dialog ? supplementFooter.content : undefined}
             onClose={() => setDialog(undefined)}
           >
             <QuickFeedForm
-              babyId={dialog.members?.[0].id ?? baby.id}
-              birth={dialog.members?.[0].birth ?? baby.birth}
+              babyId={dialog.members?.[0].id ?? quickFeedBaby.id}
+              birth={dialog.members?.[0].birth ?? quickFeedBaby.birth}
               groupBirths={dialog.members?.map(member => member.birth)}
               settings={settings}
               initialDate={dialog.date}
               lastMilkAmount={dialog.members ? 120 : lastMilkEvent?.amount}
-              onSave={event =>
+              initialKind={dialog.supplementId ? (
+                state.events.find(event => event.id === dialogSupplement?.supplement.feedId && isMilkKind(event.kind))?.kind
+                ?? (settings.lastFeedKind && isMilkKind(settings.lastFeedKind) ? settings.lastFeedKind : 'formula')
+              ) : undefined}
+              fromSupplement={!!dialog.supplementId}
+              editSupplement={!!dialog.editSupplement}
+              supplementAmount={feedingSupplement?.supplement.expectedAmount}
+              supplementTime={!dialog.members && feedingSupplement ? supplementTime(feedingSupplement.supplement.at) : undefined}
+              onFooterChange={!dialog.members && supplementPhone && !dialog.supplementId ? changeSupplementFooter : undefined}
+              renderSupplementPanel={!dialog.members && supplementPhone && !dialog.supplementId ? (amount, expanded, header, buildFeed) => (
+                <SupplementReminderForm
+                  key={activeSupplement?.supplement.token ?? quickFeedBaby.id}
+                  reminder={activeSupplement}
+                  feed={activeSupplement
+                    ? events.find(event => event.id === activeSupplement.supplement.feedId)
+                    : careStatus.lastFeed}
+                  defaultMode={settings.supplementMode ?? 'notification'}
+                  now={now.getTime()}
+                  amount={amount}
+                  expanded={expanded}
+                  renderHeader={header}
+                  onFooterChange={changeSupplementFooter}
+                  buildFeed={activeSupplement ? undefined : buildFeed}
+                  onSave={(at, mode, event) => saveSupplement(quickFeedBaby, at, mode, activeSupplement, amount, event)}
+                  onCancel={activeSupplement ? async () => {
+                    const saved = await finishSupplement(activeSupplement, false);
+                    if (saved) setDialog(active => active === dialog ? undefined : active);
+                    return saved;
+                  } : undefined}
+                  onAllowFullScreen={supplementPhone.fullScreenAlarms === false
+                    ? () => openSupplementFullScreenSettings().catch(() => notify('无法打开锁屏闹钟设置'))
+                    : undefined}
+                />
+              ) : undefined}
+              onSave={(event, linked) =>
                 dialog.members
                   ? saveGroupTemplates([event], dialog.members, {
                       after: closeActiveDialog,
                       merge: true,
                       rememberFeedKind: true,
                     })
-                  : saveFeedingEvent(event, true)
+                  : saveFeedingEvent(event, true, linked ? feedingSupplement : undefined)
               }
               onSaveSlots={entries => saveMilkSlots(entries, dialog.members)}
-              onOpenRecords={
-                dialog.members
-                  ? undefined
-                  : () => setDialog({ type: 'milkRecords', date: dialog.date })
-              }
             />
           </Sheet>
         </Theme.Provider>
+      )}
+
+      {dialog?.type === 'supplement' && dialogSupplement && (
+        <Sheet title={`${babyNames.get(dialogSupplement.babyId) ?? '宝宝'} · 补奶提醒`}
+          onClose={() => setDialog(undefined)}>
+            <View style={layout.stack}>
+              <Words heading strong size={32}>{supplementTime(dialogSupplement.supplement.at)}</Words>
+              {!!dialogSupplement.supplement.expectedAmount && (
+                <Words muted>预计补奶 {dialogSupplement.supplement.expectedAmount} mL</Words>
+              )}
+              <Button label="已补完" tone="primary" onPress={() => finishSupplement(dialogSupplement, true)} />
+              <View style={layout.wrap}>
+                <Button label="延后 10 分钟" onPress={() => snoozeSupplement(dialogSupplement)} />
+                <Button label="停止" onPress={async () => {
+                  try {
+                    await stopSupplementAlarm(dialogSupplement.id, dialogSupplement.supplement.token);
+                    setDialog(undefined);
+                  } catch {
+                    notify('无法停止闹钟，请重试');
+                  }
+                }} />
+              </View>
+            </View>
+        </Sheet>
       )}
 
       {dialog?.type === 'milkSlots' && baby && (

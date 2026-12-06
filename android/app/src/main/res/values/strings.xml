@@ -1,7 +1,5 @@
 <resources>
     <string name="app_name">伴宝成长</string>
-    <string name="picker_confirm">确定</string>
-    <string name="picker_cancel">取消</string>
     <string name="family_invite_title">家庭邀请</string>
     <string name="family_invite_waiting">正在等待家人通过同一 Wi-Fi 加入</string>
 </resources>

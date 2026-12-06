@@ -5,6 +5,7 @@ import {
   NativeModules,
   ScrollView,
   StyleSheet,
+  Switch,
   TextInput,
   View,
 } from 'react-native';
@@ -21,6 +22,7 @@ import {
   type Settings,
 } from '../src/domain/records';
 import { checklistTemplate } from '../src/domain/child-checklist';
+import { supplementTime } from '../src/domain/supplement';
 import {
   emptyFamilyHost,
 } from '../src/domain/family-sync';
@@ -45,6 +47,7 @@ import {
   darkTheme,
   lightTheme,
   pandaBambooTheme,
+  Sheet,
   Words,
 } from '../src/ui/components';
 import { DaylightBackdrop } from '../src/ui/daylight-glass';
@@ -156,7 +159,7 @@ test('invitation stays shareable after a member joins and hides sharing when una
   }
 });
 
-async function enterReminderTime(
+async function enterClockTime(
   root: ReactTestRenderer.ReactTestInstance,
   label: string,
   hour: string,
@@ -171,6 +174,26 @@ async function enterReminderTime(
       .find(node => node.props.accessibilityLabel === `${label} ${part}`)!;
     await ReactTestRenderer.act(async () => input.props.onChangeText(value));
   }
+}
+
+async function chooseCalendarDay(
+  root: ReactTestRenderer.ReactTestInstance,
+  from: string,
+  to: string,
+) {
+  const calendar = root.findByType(DateCalendar);
+  const [fromYear, fromMonth] = from.split('-').map(Number);
+  const [year, month, day] = to.split('-').map(Number);
+  const delta = (year - fromYear) * 12 + month - fromMonth;
+  for (let i = 0; i < Math.abs(delta); i += 1) {
+    const step = findPressable(calendar, delta < 0 ? '上个月' : '下个月')!;
+    expect(step.props.disabled).toBe(false);
+    await ReactTestRenderer.act(async () => step.props.onPress());
+  }
+  const suffix = to === dateKey() ? '，今天' : '';
+  const button = findPressable(calendar, `${year} 年 ${month} 月 ${day} 日${suffix}`)!;
+  expect(button.props.disabled).toBe(false);
+  await ReactTestRenderer.act(async () => button.props.onPress());
 }
 
 test('first-run onboarding saves the chosen animal and sex', async () => {
@@ -477,7 +500,7 @@ test('reminders move between pending and confirmed while keeping urgency counts 
   await ReactTestRenderer.act(async () => screen.unmount());
 });
 
-test('home previews every baby’s reminders above the active sleep timer', async () => {
+test('home previews two reminders above the sleep timer and shows the full count', async () => {
   const today = dateKey();
   const measure = jest
     .spyOn(View.prototype, 'measureInWindow')
@@ -496,12 +519,20 @@ test('home previews every baby’s reminders above the active sleep timer', asyn
       JSON.stringify({
         ...emptyData,
         babies,
-        reminders: babies.map(({ id, name }) => ({
-          id: `reminder-${id}`,
-          title: `${name}体检`,
-          babyId: id,
-          date: today,
-        })),
+        reminders: [
+          ...babies.map(({ id, name }) => ({
+            id: `reminder-${id}`,
+            title: `${name}体检`,
+            babyId: id,
+            date: today,
+          })),
+          ...Array.from({ length: 5 }, (_, index) => ({
+            id: `future-${index}`,
+            title: `下周待办 ${index + 1}`,
+            babyId: babies[0].id,
+            date: offsetDate(today, 7),
+          })),
+        ],
         events: [
           {
             id: 'sleep',
@@ -545,13 +576,16 @@ test('home previews every baby’s reminders above the active sleep timer', asyn
         .findByType(TodayReminders)
         .findAllByType(BabyAvatar)
         .map(node => node.props.name),
-    ).toEqual(['团子', '米粒', '豆豆']);
-    for (const { name } of babies) expect(hasWord(`${name}体检`)).toBe(true);
+    ).toEqual(['团子', '米粒']);
+    expect(hasWord('全部 8 项 ›')).toBe(true);
+    expect(hasWord('豆豆体检')).toBe(false);
 
     await press('切换宝宝，当前团子，另有 2 位');
     await press(`米粒，${ageLabel(babies[1].birth, today)}`);
     expect(homeSections().map(node => node.type)).toEqual([TodayReminders]);
-    for (const { name } of babies) expect(hasWord(`${name}体检`)).toBe(true);
+    expect(hasWord('团子体检')).toBe(true);
+    expect(hasWord('米粒体检')).toBe(true);
+    expect(hasWord('豆豆体检')).toBe(false);
     await press('全部待办');
     await press('查看 豆豆体检，豆豆');
     expect(hasWord('待办详情')).toBe(true);
@@ -565,6 +599,240 @@ test('home previews every baby’s reminders above the active sleep timer', asyn
   } finally {
     await ReactTestRenderer.act(async () => screen.unmount());
     measure.mockRestore();
+  }
+});
+
+test('the new supplement form saves the current feed and links its reminder in one write', async () => {
+  const today = dateKey();
+  const feed: CareEvent = {
+    id: 'nursing', babyId: 'baby', kind: 'breast', source: 'actual',
+    date: offsetDate(today, -1), minute: 1200, precision: 'minute', duration: 15,
+  };
+  const applyChanges = jest.fn().mockResolvedValue(undefined);
+  NativeModules.GrowLocalData = {
+    read: jest.fn().mockResolvedValue(JSON.stringify({
+      ...emptyData,
+      babies: [{ id: 'baby', name: '团子', birth: offsetDate(today, -30), sex: 'unknown', checklistAdded: true }],
+      events: [feed],
+    })),
+    applyChanges,
+    getSupplementDevice: jest.fn().mockResolvedValue({
+      deviceId: 'this-phone', notifications: true, exactAlarms: true,
+    }),
+  };
+  let screen!: ReactTestRenderer.ReactTestRenderer;
+  const press = (label: string) =>
+    ReactTestRenderer.act(async () => findPressable(screen.root, label)!.props.onPress());
+  try {
+    await ReactTestRenderer.act(async () => { screen = ReactTestRenderer.create(<App />); });
+    await press('喂养');
+    await press('配方奶（奶粉）');
+    const supplementSwitch = screen.root.findAllByType(Switch).find(
+      node => node.props.accessibilityLabel === '设置这次补奶提醒',
+    );
+    expect(supplementSwitch?.props.value).toBe(false);
+    await ReactTestRenderer.act(async () => {
+      await supplementSwitch!.props.onValueChange(true);
+    });
+    await press('修改精确时间和备注');
+    const note = screen.root.findAllByType(TextInput).find(
+      input => input.props.accessibilityLabel === '备注（选填）',
+    );
+    expect(note).toBeDefined();
+    await ReactTestRenderer.act(async () => note!.props.onChangeText('本次喂养'));
+    await press('修改精确时间和备注');
+    await press('闹钟');
+    await press('选择喂养时段，可多选');
+    expect(screen.root.findAllByType(Sheet).some(
+      sheet => sheet.props.title === '选择喂养时段',
+    )).toBe(true);
+    await press('返回单笔');
+    expect(findPressable(screen.root, '闹钟')?.props.accessibilityState.checked).toBe(true);
+    const presets = screen.root.findAllByType(ScrollView).find(node =>
+      node.props.horizontal && findPressable(node, '不记奶量'),
+    );
+    expect(presets).toBeDefined();
+    for (const amount of [90, 120, 150, 180]) {
+      expect(findPressable(presets!, `${amount} mL`)).toBeDefined();
+    }
+    await press('不记奶量');
+    const saveButton = () => screen.root.findAllByType(Button).find(node =>
+      node.props.label?.startsWith('保存 · ') && node.props.label.endsWith('补奶提醒'),
+    )!;
+    expect(saveButton().props.label).not.toContain('mL');
+    expect(screen.root.findByType(Sheet).props.footer).toBeDefined();
+    await press('闹钟');
+    expect(findPressable(screen.root, '闹钟')?.props.accessibilityState.checked).toBe(true);
+    expect(findPressable(screen.root, '通知提醒')?.props.accessibilityState.checked).toBe(false);
+    await press('90 mL');
+    const before = Date.now();
+    expect(saveButton().props.label).toMatch(/^保存 · 90 mL · .+ 补奶提醒$/);
+    await ReactTestRenderer.act(async () => saveButton().props.onPress());
+    expect(applyChanges).toHaveBeenCalledTimes(1);
+    const written = JSON.parse(applyChanges.mock.calls[0][0]);
+    const actual = written.find((row: { table: string }) => row.table === 'events').value;
+    const reminder = written.find((row: { table: string }) => row.table === 'reminders').value;
+    expect(actual).toMatchObject({ kind: 'formula', source: 'actual', amount: 90, note: '本次喂养' });
+    expect(reminder).toMatchObject({
+      babyId: feed.babyId, supplement: {
+        feedId: actual.id, mode: 'alarm', deviceId: 'this-phone',
+      },
+    });
+    expect(reminder.supplement.expectedAmount).toBeUndefined();
+    expect(reminder.supplement.at).toBeGreaterThanOrEqual(before + 20 * 60000);
+    expect(reminder.supplement.at).toBeLessThanOrEqual(Date.now() + 20 * 60000);
+    expect(findPressable(screen.root, '开启提醒')).toBeUndefined();
+  } finally {
+    await ReactTestRenderer.act(async () => screen?.unmount());
+  }
+});
+
+test.each([
+  ['scheduled', '取消提醒'],
+  ['elapsed', '关闭提醒'],
+  ['elapsed', '再次提醒'],
+] as const)(
+  'the home supplement editor handles a %s reminder with %s',
+  async (state, action) => {
+    const scheduled = state === 'scheduled';
+    const today = dateKey();
+    const at = Date.now() + (scheduled ? 600_000 : -600_000);
+    const applyChanges = jest.fn().mockResolvedValue(undefined);
+    const reminder = {
+      id: 'supplement-baby',
+      babyId: 'baby',
+      title: '补奶提醒',
+      supplement: {
+        at,
+        mode: 'notification',
+        expectedAmount: scheduled ? undefined : 60,
+        deviceId: 'this-phone',
+        token: 'old-schedule',
+      },
+    };
+    NativeModules.GrowLocalData = {
+      read: jest.fn().mockResolvedValue(JSON.stringify({
+        ...emptyData,
+        babies: [{ id: 'baby', name: '团子', birth: offsetDate(today, -30), sex: 'unknown', checklistAdded: true }],
+        events: [{ id: 'last-bottle', babyId: 'baby', kind: 'bottle', date: today, minute: 0, precision: 'minute', source: 'actual', amount: 70 }],
+        reminders: [reminder],
+      })),
+      applyChanges,
+      getSupplementDevice: jest.fn().mockResolvedValue({
+        deviceId: 'this-phone', notifications: true, exactAlarms: true,
+      }),
+    };
+    let screen!: ReactTestRenderer.ReactTestRenderer;
+    try {
+      await ReactTestRenderer.act(async () => { screen = ReactTestRenderer.create(<App />); });
+      const homeLabel = `${supplementTime(at)} 补奶提醒${scheduled ? '' : '，已提醒'}`;
+      const switchControl = () => screen.root.findAllByType(Switch).find(
+        node => node.props.accessibilityLabel === '设置这次补奶提醒',
+      )!;
+      const milkAmount = () => screen.root.findAllByProps({ accessibilityLabel: '奶量滑条' })
+        .find(node => node.props.accessibilityValue)?.props.accessibilityValue.text;
+      await ReactTestRenderer.act(async () => findPressable(screen.root, '喂养')!.props.onPress());
+      expect(switchControl().props.value).toBe(false);
+      expect(milkAmount()).toBe('70 mL');
+      await ReactTestRenderer.act(async () => switchControl().props.onValueChange(true));
+      expect(milkAmount()).toBe('70 mL');
+      await ReactTestRenderer.act(async () => switchControl().props.onValueChange(false));
+      expect(switchControl().props.value).toBe(false);
+      expect(milkAmount()).toBe('70 mL');
+      expect(applyChanges).not.toHaveBeenCalled();
+      await ReactTestRenderer.act(async () => screen.root.findByType(Sheet).props.onClose());
+      await ReactTestRenderer.act(async () => findPressable(screen.root, homeLabel)!.props.onPress());
+      expect(switchControl().props.value).toBe(true);
+      expect(milkAmount()).toBe(scheduled ? '0 mL' : '60 mL');
+      expect(findPressable(screen.root, '已补完')).toBeUndefined();
+      const cancel = findPressable(screen.root, '取消提醒');
+      const dismiss = findPressable(screen.root, '关闭提醒');
+      const repeat = screen.root.findAllByType(Button).find(node => node.props.label.startsWith('再次提醒 · '));
+      if (scheduled) {
+        expect(repeat).toBeUndefined();
+        expect(dismiss).toBeUndefined();
+        expect(findPressable(screen.root, '保存修改')).toBeDefined();
+      } else {
+        expect(cancel).toBeUndefined();
+        expect(dismiss).toBeDefined();
+        expect(repeat).toBeDefined();
+      }
+      if (action === '再次提醒') {
+        await ReactTestRenderer.act(async () => repeat!.props.onPress());
+        const changes = JSON.parse(applyChanges.mock.calls[0][0]);
+        const next = changes.find((row: { table: string }) => row.table === 'reminders').value;
+        expect(next).toMatchObject({ id: reminder.id, supplement: { mode: 'notification', expectedAmount: 60 } });
+        expect(next.supplement.token).not.toBe(reminder.supplement.token);
+        expect(next.supplement.at).toBeGreaterThan(Date.now());
+        expect(changes.some((row: { table: string }) => row.table === 'events')).toBe(false);
+      } else {
+        await ReactTestRenderer.act(async () => findPressable(screen.root, action)!.props.onPress());
+        expect(JSON.parse(applyChanges.mock.calls[0][0])).toEqual([{ table: 'reminders', id: reminder.id }]);
+        expect(findPressable(screen.root, homeLabel)).toBeUndefined();
+      }
+      expect(applyChanges).toHaveBeenCalledTimes(1);
+      expect(screen.root.findAllByType(Sheet)).toHaveLength(0);
+    } finally {
+      await ReactTestRenderer.act(async () => screen?.unmount());
+    }
+  },
+);
+
+test('a synced supplement is quiet by default and a linked feed completes it with the actual milk kind', async () => {
+  const today = dateKey();
+  const device = { deviceId: 'new-phone', notifications: true, exactAlarms: true };
+  const setSupplementEnabled = jest.fn().mockResolvedValue({ ...device, enabled: true });
+  const applyChanges = jest.fn().mockResolvedValue(undefined);
+  const feed: CareEvent = {
+    id: 'first-milk', babyId: 'baby', kind: 'formula', source: 'actual',
+    date: today, minute: 0, precision: 'minute', amount: 120,
+  };
+  NativeModules.GrowLocalData = {
+    read: jest.fn().mockResolvedValue(JSON.stringify({
+      ...emptyData,
+      babies: [{ id: 'baby', name: '团子', birth: offsetDate(today, -30), sex: 'unknown', checklistAdded: true }],
+      events: [feed],
+      reminders: [{
+        id: 'supplement-baby', babyId: 'baby', title: '补奶提醒',
+        supplement: {
+          at: Date.now() + 20 * 60000, feedId: feed.id, mode: 'notification',
+          expectedAmount: 60, deviceId: 'other-phone', token: 'family-schedule',
+        },
+      }],
+    })),
+    applyChanges,
+    getSupplementDevice: jest.fn().mockResolvedValue(device),
+    setSupplementEnabled,
+  };
+  let screen!: ReactTestRenderer.ReactTestRenderer;
+  const press = (label: string) =>
+    ReactTestRenderer.act(async () => findPressable(screen.root, label)!.props.onPress());
+  try {
+    await ReactTestRenderer.act(async () => { screen = ReactTestRenderer.create(<App />); });
+    await press('开启提醒');
+    expect(setSupplementEnabled).toHaveBeenCalledWith(true);
+    expect(findPressable(screen.root, '开启提醒')).toBeUndefined();
+    await press('我的');
+    expect(screen.root.findAllByType(Switch).find(node =>
+      node.props.accessibilityLabel === '本机补奶提醒',
+    )?.props.value).toBe(true);
+    await press('首页');
+    await press('喂养');
+    await press('本次是补奶');
+    await press('瓶装母乳');
+    await press('90 mL');
+    await press('保存 · 90 mL');
+    const written = JSON.parse(applyChanges.mock.calls[0][0]);
+    expect(written.find((row: { table: string }) => row.table === 'events').value).toMatchObject({
+      kind: 'bottle', amount: 90, supplement: { feedId: feed.id },
+    });
+    expect(written.find((row: { table: string }) => row.table === 'reminders').value).toMatchObject({
+      id: 'supplement-baby', completed: true,
+    });
+    await press('记录');
+    expect(screen.root.findAllByType(Words).map(node => node.props.children)).toContain('同一顿喂养');
+  } finally {
+    await ReactTestRenderer.act(async () => screen?.unmount());
   }
 });
 
@@ -588,7 +856,6 @@ test('a to-do can be sent to the calendar and saved with a notification time', a
         ],
       }),
     ),
-    selectDate: jest.fn().mockResolvedValue(dueDate),
     addReminderToCalendar,
     applyChanges,
   };
@@ -604,8 +871,9 @@ test('a to-do can be sent to the calendar and saved with a notification time', a
   await press('添加待办');
   await press('儿童体检');
   await press('选择提醒日期');
+  await chooseCalendarDay(screen.root, today, dueDate);
   await press('提前 3 天');
-  await enterReminderTime(screen.root, '通知时间', '08', '30');
+  await enterClockTime(screen.root, '通知时间', '08', '30');
   await press('添加到手机日历');
   expect(addReminderToCalendar).toHaveBeenCalledWith('儿童体检', dueDate, -1);
   expect(applyChanges).not.toHaveBeenCalled();
@@ -645,7 +913,6 @@ test('a shared to-do is saved in one write and completes independently for each 
         })),
       }),
     ),
-    selectDate: jest.fn().mockResolvedValue(offsetDate(today, 7)),
     applyChanges,
   };
   let screen!: ReactTestRenderer.ReactTestRenderer;
@@ -669,6 +936,7 @@ test('a shared to-do is saved in one write and completes independently for each 
     expect(selected('豆豆')).toBe(false);
     await press('儿童体检');
     await press('选择提醒日期');
+    await chooseCalendarDay(screen.root, today, offsetDate(today, 7));
     await press('提前 3 天');
     await press('保存提醒');
     const [first, second] = writes(0);
@@ -981,10 +1249,10 @@ test('editing a timed to-do replaces participants while retaining their independ
     const form = screen.root.findByType(ReminderForm);
     await press('米粒', form);
     await press('豆豆', form);
-    await enterReminderTime(form, '提醒时间（选填）', '24', '30');
+    await enterClockTime(form, '提醒时间（选填）', '24', '30');
     await press('保存提醒', form);
     expect(applyChanges).not.toHaveBeenCalled();
-    await enterReminderTime(form, '提醒时间（选填）', '15', '30');
+    await enterClockTime(form, '提醒时间（选填）', '15', '30');
     await press('到期当天', form);
     await press('添加到手机日历', form);
     expect(addReminderToCalendar).toHaveBeenCalledWith(
@@ -2292,7 +2560,6 @@ test('the home feeding time opens multi-select with manual and calendar date ent
   const today = dateKey();
   const yesterday = offsetDate(today, -1);
   const calendarDate = offsetDate(today, -2);
-  const selectDate = jest.fn().mockResolvedValue(calendarDate);
   const applyChanges = jest
     .fn()
     .mockRejectedValueOnce(new Error('disk'))
@@ -2314,7 +2581,6 @@ test('the home feeding time opens multi-select with manual and calendar date ent
       }),
     ),
     applyChanges,
-    selectDate,
   };
   let screen!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(async () => {
@@ -2335,10 +2601,19 @@ test('the home feeding time opens multi-select with manual and calendar date ent
 
   try {
     await press('喂养');
+    expect(findPressable(screen.root, '瓶喂记录')).toBeUndefined();
+    await press('修改精确时间和备注');
+    expect(screen.root.findAllByType(TextInput).some(
+      input => input.props.accessibilityLabel === '备注（选填）',
+    )).toBe(true);
+    await press('修改精确时间和备注');
     await press('选择喂养时段，可多选');
     expect(dateInput().props.value).toBe(today);
     await press('选择喂养日期');
-    expect(selectDate).toHaveBeenCalledWith(today);
+    const calendar = screen.root.findByType(DateCalendar);
+    expect(calendar.props.selected).toBe(today);
+    expect(findPressable(calendar, '下个月')?.props.disabled).toBe(true);
+    await chooseCalendarDay(screen.root, today, calendarDate);
     expect(dateInput().props.value).toBe(calendarDate);
     await ReactTestRenderer.act(async () => {
       dateInput().props.onChangeText(yesterday);
@@ -2406,7 +2681,6 @@ test('the home feeding time opens multi-select with manual and calendar date ent
 test('sleep start and wake use grouped time controls with independent dates and precision', async () => {
   const date = offsetDate(dateKey(), -2);
   const endDate = offsetDate(date, 1);
-  const selectTime = jest.fn().mockResolvedValue(15);
   const onSave = jest.fn();
   const event: CareEvent = {
     id: 'sleep',
@@ -2420,7 +2694,6 @@ test('sleep start and wake use grouped time controls with independent dates and 
     kind: 'sleep',
     source: 'actual',
   };
-  NativeModules.GrowLocalData = { selectTime };
 
   function SleepEditor() {
     const [draft, setDraft] = useState(toDraft(event));
@@ -2455,7 +2728,12 @@ test('sleep start and wake use grouped time controls with independent dates and 
     await press('00:00–01:00');
     await press('醒来时间（选填），按分钟');
     await press('醒来时间（选填） 00:00');
-    expect(selectTime).toHaveBeenCalledWith(0);
+    await enterClockTime(screen.root, '醒来时间（选填）', '24', '15');
+    expect(findPressable(screen.root, '确定')?.props.disabled).toBe(true);
+    await press('关闭');
+    await press('醒来时间（选填） 00:00');
+    await enterClockTime(screen.root, '醒来时间（选填）', '00', '15');
+    await press('确定');
     await press('保存');
     expect(onSave).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -2492,7 +2770,6 @@ test('home custom records batch-save selected hours with the same title and note
         ],
       }),
     ),
-    selectDate: jest.fn().mockResolvedValue(yesterday),
     applyChanges,
   };
 
@@ -2528,6 +2805,7 @@ test('home custom records batch-save selected hours with the same title and note
     await type('记录标题', ' 抚触 ');
     await press('选择记录时段，可多选');
     await press('选择日期');
+    await chooseCalendarDay(screen.root, today, yesterday);
     await press('上午');
     await press('08:00–09:00');
     await press('下午');
@@ -2569,13 +2847,105 @@ test('home custom records batch-save selected hours with the same title and note
   }
 });
 
+test('deleting the latest bottle feed refreshes the home timer immediately', async () => {
+  jest.useFakeTimers({
+    doNotFake: [
+      'setImmediate',
+      'clearImmediate',
+      'queueMicrotask',
+      'nextTick',
+      'setTimeout',
+      'clearTimeout',
+      'setInterval',
+      'clearInterval',
+    ],
+  });
+  jest.setSystemTime(new Date(2026, 11, 5, 20, 40, 55));
+  const today = dateKey();
+  const originalLocalData = NativeModules.GrowLocalData;
+  const previousFeed: CareEvent = {
+    id: 'earlier-feed',
+    babyId: 'baby',
+    date: today,
+    minute: 20 * 60 + 10,
+    precision: 'minute',
+    kind: 'bottle',
+    source: 'actual',
+    amount: 90,
+  };
+  const latestFeed: CareEvent = {
+    ...previousFeed,
+    id: 'latest-feed',
+    minute: 20 * 60 + 35,
+    kind: 'formula',
+    amount: 120,
+  };
+  const applyChanges = jest.fn().mockResolvedValue(undefined);
+  NativeModules.GrowLocalData = {
+    read: jest.fn().mockResolvedValue(
+      JSON.stringify({
+        ...emptyData,
+        babies: [
+          {
+            id: 'baby',
+            name: '宝宝',
+            birth: offsetDate(today, -30),
+            sex: 'unknown',
+            checklistAdded: true,
+          },
+        ],
+        events: [previousFeed, latestFeed],
+      }),
+    ),
+    applyChanges,
+  };
+
+  let screen!: ReactTestRenderer.ReactTestRenderer;
+  const press = (label: string) =>
+    ReactTestRenderer.act(async () =>
+      findPressable(screen.root, label)!.props.onPress(),
+    );
+  const elapsed = () =>
+    screen.root
+      .findAllByType(Words)
+      .find(
+        node =>
+          typeof node.props.children === 'string' &&
+          node.props.children.startsWith('距上次喂奶 '),
+      )?.props.children;
+
+  try {
+    await ReactTestRenderer.act(async () => {
+      screen = ReactTestRenderer.create(<App />);
+    });
+    expect(elapsed()).toBe('距上次喂奶 5 分钟前');
+    await press('查看瓶喂记录');
+    await press('修改奶量，20:35，120 mL');
+    await press('时间、备注和删除');
+    jest.setSystemTime(Date.now() + 5000);
+    await press('删除记录');
+    expect(JSON.parse(applyChanges.mock.calls[0][0])).toEqual([
+      {
+        table: 'events',
+        id: latestFeed.id,
+        value: { ...latestFeed, deleted: true },
+      },
+    ]);
+    expect(elapsed()).toBe('距上次喂奶 31 分钟前');
+    await press('撤销');
+    expect(elapsed()).toBe('距上次喂奶 6 分钟前');
+  } finally {
+    await ReactTestRenderer.act(async () => screen?.unmount());
+    NativeModules.GrowLocalData = originalLocalData;
+    jest.useRealTimers();
+  }
+});
+
 test('home quick records update or undo the same event', async () => {
   const applyChanges = jest.fn().mockResolvedValue(undefined);
   const confirmCareRecord = jest.fn();
   const today = dateKey();
   const yesterday = offsetDate(today, -1);
-  const selectDate = jest.fn().mockResolvedValue(yesterday);
-  const selectTime = jest.fn().mockResolvedValue(8 * 60 + 17);
   NativeModules.GrowLocalData = {
     read: jest.fn().mockResolvedValue(
       JSON.stringify({
@@ -2594,8 +2964,6 @@ test('home quick records update or undo the same event', async () => {
     ),
     applyChanges,
     confirmCareRecord,
-    selectDate,
-    selectTime,
   };
 
   let screen!: ReactTestRenderer.ReactTestRenderer;
@@ -2682,7 +3050,7 @@ test('home quick records update or undo the same event', async () => {
     const calendar = findPressable(screen.root, '选择日期')!;
     expect(calendar.props.icon).toBeDefined();
     await press('选择日期');
-    expect(selectDate).toHaveBeenCalledWith(today);
+    await chooseCalendarDay(screen.root, today, yesterday);
     expect(
       screen.root
         .findAllByType(TextInput)
@@ -2699,7 +3067,8 @@ test('home quick records update or undo the same event', async () => {
     expect(findPressable(screen.root, '上午')).toBeUndefined();
     await press('发生时间，按分钟');
     await press('时间 08:00');
-    expect(selectTime).toHaveBeenCalledWith(480);
+    await enterClockTime(screen.root, '发生时间', '08', '17');
+    await press('确定');
     await press('保存');
     expect(eventWrites()[4].value).toMatchObject({
       kind: 'other',

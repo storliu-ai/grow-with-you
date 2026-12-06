@@ -1,6 +1,6 @@
 {
   "name": "grow-with-you",
-  "version": "1.0.5",
+  "version": "1.0.12",
   "private": true,
   "scripts": {
     "android": "react-native run-android",

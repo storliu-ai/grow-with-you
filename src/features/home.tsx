@@ -289,6 +289,8 @@ export function HomeHeader({
   onOpenBabyMenu,
   onToggleNight,
   onOpenReminders,
+  supplementEnabled,
+  onToggleSupplement,
 }: {
   babies: Baby[];
   active: Baby;
@@ -302,6 +304,8 @@ export function HomeHeader({
   onOpenBabyMenu: (anchor: View) => void;
   onToggleNight: () => void;
   onOpenReminders: () => void;
+  supplementEnabled?: boolean;
+  onToggleSupplement?: () => void;
 }) {
   const theme = useTheme();
   return (
@@ -319,6 +323,22 @@ export function HomeHeader({
         />
       </View>
       <View style={styles.headerActions}>
+        {onToggleSupplement && (
+          <Pressable
+            accessibilityRole="switch"
+            accessibilityLabel="本机补奶提醒"
+            accessibilityState={{ checked: supplementEnabled }}
+            onPress={onToggleSupplement}
+            style={[
+              styles.circleBtn,
+              theme.glass && glassStyles.raised,
+              { backgroundColor: supplementEnabled ? theme.cream : theme.card,
+                borderColor: supplementEnabled ? theme.creamBorder : theme.line },
+            ]}
+          >
+            <Glyph name={supplementEnabled ? 'bell' : 'bellOff'} color={supplementEnabled ? theme.amber : theme.muted} />
+          </Pressable>
+        )}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={isDark ? '切换日间浅色模式' : '切换夜间暗色模式'}

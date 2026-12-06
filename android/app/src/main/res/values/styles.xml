@@ -6,28 +6,4 @@
         <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
     </style>
 
-    <style name="GrowPickerLight" parent="android:style/Theme.Material.Light.Dialog.Alert">
-        <item name="android:colorAccent">#23614C</item>
-        <item name="android:colorBackground">#FFFFFF</item>
-        <item name="android:colorBackgroundFloating">#FFFFFF</item>
-    </style>
-    <style name="GrowPickerPanda" parent="GrowPickerLight">
-        <item name="android:colorAccent">#2A6A47</item>
-        <item name="android:colorBackground">#FDFEFB</item>
-        <item name="android:colorBackgroundFloating">#FDFEFB</item>
-    </style>
-    <style name="GrowPickerDark" parent="android:style/Theme.Material.Dialog.Alert">
-        <item name="android:colorAccent">#B8CDAA</item>
-        <item name="android:colorBackground">#303834</item>
-        <item name="android:colorBackgroundFloating">#303834</item>
-        <item name="android:datePickerStyle">@style/GrowDatePickerDark</item>
-        <item name="android:timePickerStyle">@style/GrowTimePickerDark</item>
-    </style>
-    <style name="GrowDatePickerDark" parent="android:style/Widget.Material.DatePicker">
-        <item name="android:headerBackground">#414F43</item>
-    </style>
-    <style name="GrowTimePickerDark" parent="android:style/Widget.Material.TimePicker">
-        <item name="android:headerBackground">#414F43</item>
-    </style>
-
 </resources>

@@ -4,10 +4,21 @@ import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
+import com.growwithyou.storage.SupplementRingingService
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
 class MainActivity : ReactActivity() {
+  override fun onResume() {
+    super.onResume()
+    SupplementRingingService.onMainActivityResumed(this)
+  }
+
+  override fun onPause() {
+    SupplementRingingService.onMainActivityPaused(this)
+    super.onPause()
+  }
+
   private var onFamilyScan: ((String?) -> Unit)? = null
   private val familyScanner = registerForActivityResult(ScanContract()) { result ->
     val callback = onFamilyScan

@@ -166,7 +166,7 @@ export function RecordRow({
           </Words>
         )}
         <Words size={15} strong>
-          {eventTitle(event)}
+          {event.supplement ? `补奶 · ${eventTitle(event)}` : eventTitle(event)}
         </Words>
         {event.title &&
           event.title !== kinds[event.kind].label &&

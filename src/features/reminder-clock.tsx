@@ -21,19 +21,23 @@ export function ReminderClock({
   label,
   value,
   onChange,
+  hideLabel = false,
 }: {
   label: string;
   value: ClockFields;
   onChange: (next: ClockFields) => void;
+  hideLabel?: boolean;
 }) {
   const theme = useTheme();
   const minute = clockMinute(value);
   const invalid = !!(value.hour || value.minute) && minute === undefined;
   return (
     <View style={styles.clock}>
-      <Words strong size={13}>
-        {label}
-      </Words>
+      {!hideLabel && (
+        <Words strong size={13}>
+          {label}
+        </Words>
+      )}
       <View style={layout.row}>
         {(['hour', 'minute'] as const).map((part, index) => (
           <View key={part} style={layout.row}>

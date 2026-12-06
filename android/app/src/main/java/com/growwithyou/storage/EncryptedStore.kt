@@ -167,6 +167,11 @@ internal class EncryptedStore(context: Context) {
       if (cursor.moveToFirst()) JSONObject(cursor.getString(0)) else null
     }
 
+  fun baby(id: String): JSONObject? = connection()
+    .rawQuery("SELECT payload FROM babies WHERE id = ?", arrayOf(id)).use { cursor ->
+      if (cursor.moveToFirst()) JSONObject(cursor.getString(0)) else null
+    }
+
   fun applyChanges(raw: String): Set<String> {
     val changes = JSONArray(raw)
     val db = connection()

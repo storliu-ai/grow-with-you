@@ -61,6 +61,10 @@ internal object ReminderAlarms {
   }
 
   fun schedule(context: Context, reminder: JSONObject) {
+    if (reminder.has("supplement")) {
+      SupplementAlarms.schedule(context, reminder)
+      return
+    }
     val trigger = triggerAt(reminder) ?: return
     if (trigger <= System.currentTimeMillis()) return
     val id = reminder.getString("id")
@@ -73,6 +77,10 @@ internal object ReminderAlarms {
   }
 
   fun cancel(context: Context, id: String) {
+    if (id.startsWith("supplement-")) {
+      SupplementAlarms.cancel(context, id)
+      return
+    }
     PendingIntent.getBroadcast(
       context, 0, alarmIntent(context, id),
       PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
@@ -84,6 +92,7 @@ internal object ReminderAlarms {
   }
 
   fun handle(context: Context, store: EncryptedStore, intent: Intent) {
+    if (SupplementAlarms.handle(context, store, intent)) return
     if (intent.action != ALARM) {
       store.reminders().forEach { schedule(context, it) }
       return

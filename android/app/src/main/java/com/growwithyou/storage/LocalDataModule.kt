@@ -1,19 +1,15 @@
 package com.growwithyou.storage
 
 import android.app.Activity
-import android.app.AlertDialog
-import android.app.DatePickerDialog
-import android.app.TimePickerDialog
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.InsetDrawable
 import android.net.Uri
+import android.os.Build
 import android.provider.CalendarContract
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
-import android.view.ViewGroup
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import com.facebook.react.ReactPackage
@@ -26,10 +22,8 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.uimanager.ViewManager
 import com.growwithyou.BuildConfig
-import com.growwithyou.R
 import org.json.JSONObject
 import java.util.Calendar
-import java.util.Locale
 import java.util.TimeZone
 
 class LocalDataPackage : ReactPackage {
@@ -41,14 +35,6 @@ class LocalDataPackage : ReactPackage {
 
 internal class LocalDataModule(context: ReactApplicationContext) : ReactContextBaseJavaModule(context) {
   private val store by lazy { EncryptedStore(context) }
-
-  private enum class PickerPalette(val theme: Int, val surface: String, val dimAmount: Float) {
-    LIGHT(R.style.GrowPickerLight, "#FFFFFF", 0.45f),
-    PANDA(R.style.GrowPickerPanda, "#FDFEFB", 0.41f),
-    DARK(R.style.GrowPickerDark, "#303834", 0.50f),
-  }
-
-  @Volatile private var pickerPalette = PickerPalette.LIGHT
 
   private data class Picker(
     val request: Int,
@@ -89,31 +75,6 @@ internal class LocalDataModule(context: ReactApplicationContext) : ReactContextB
       } catch (_: Exception) {
         promise.reject("APP_VERSION_COPY", "复制失败，请重试")
       }
-    }
-  }
-
-  @ReactMethod
-  fun setPickerAppearance(appearance: String) {
-    pickerPalette = when (appearance) {
-      "dark" -> PickerPalette.DARK
-      "pandaBamboo" -> PickerPalette.PANDA
-      else -> PickerPalette.LIGHT
-    }
-  }
-
-  private fun showDateTimePicker(dialog: AlertDialog, palette: PickerPalette) {
-    dialog.show()
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setText(R.string.picker_confirm)
-    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setText(R.string.picker_cancel)
-    val density = dialog.context.resources.displayMetrics.density
-    val surface = GradientDrawable().apply {
-      cornerRadius = 24 * density
-      setColor(Color.parseColor(palette.surface))
-    }
-    val inset = (12 * density).toInt()
-    dialog.window?.apply {
-      setBackgroundDrawable(InsetDrawable(surface, inset))
-      setDimAmount(palette.dimAmount)
     }
   }
 
@@ -162,6 +123,77 @@ internal class LocalDataModule(context: ReactApplicationContext) : ReactContextB
       }
       null
     }
+
+  private fun supplementDevice() = Arguments.createMap().apply {
+    val context = reactApplicationContext
+    putString("deviceId", SupplementAlarms.deviceId(context))
+    SupplementAlarms.enabled(context)?.let { putBoolean("enabled", it) }
+    putBoolean("notifications", SupplementAlarms.notificationsAllowed(context))
+    putBoolean("exactAlarms", SupplementAlarms.exactAlarmsAllowed(context))
+    putBoolean("fullScreenAlarms", Build.VERSION.SDK_INT < 34 ||
+      context.getSystemService(NotificationManager::class.java).canUseFullScreenIntent())
+    putArray("snoozes", Arguments.createArray().apply {
+      SupplementAlarms.pendingSnoozes(context).forEach { snooze ->
+        pushMap(Arguments.createMap().apply {
+          putString("id", snooze.getString("id"))
+          putString("token", snooze.getString("token"))
+          putDouble("at", snooze.getLong("at").toDouble())
+        })
+      }
+    })
+  }
+
+  @ReactMethod fun getSupplementDevice(promise: Promise) =
+    perform(promise, "无法读取本机补奶提醒设置") { supplementDevice() }
+
+  @ReactMethod fun setSupplementEnabled(enabled: Boolean, promise: Promise) =
+    perform(promise, "无法保存本机补奶提醒设置") {
+      val context = reactApplicationContext
+      val reminders = store.reminders().filter { it.has("supplement") }
+      SupplementAlarms.setEnabled(context, enabled)
+      updateAlarms {
+        reminders.forEach {
+          SupplementAlarms.cancel(context, it.getString("id"))
+          if (enabled) SupplementAlarms.schedule(context, it)
+        }
+      }
+      supplementDevice()
+    }
+
+  @ReactMethod fun openSupplementAlarmSettings(promise: Promise) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      promise.resolve(null)
+      return
+    }
+    openSupplementSettings(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, promise)
+  }
+
+  @ReactMethod fun openSupplementFullScreenSettings(promise: Promise) {
+    if (Build.VERSION.SDK_INT < 34) {
+      promise.resolve(null)
+      return
+    }
+    openSupplementSettings(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, promise)
+  }
+
+  private fun openSupplementSettings(action: String, promise: Promise) {
+    reactApplicationContext.runOnUiQueueThread {
+      try {
+        val context = reactApplicationContext
+        checkNotNull(context.currentActivity).startActivity(Intent(
+          action, Uri.parse("package:${context.packageName}"),
+        ))
+        promise.resolve(null)
+      } catch (error: Exception) {
+        promise.reject("SUPPLEMENT_SETTINGS", "无法打开闹钟设置", error)
+      }
+    }
+  }
+
+  @ReactMethod fun stopSupplementAlarm(id: String, token: String, promise: Promise) {
+    SupplementRingingService.dismiss(id, token)
+    promise.resolve(null)
+  }
 
   @ReactMethod fun replace(data: String, promise: Promise) =
     perform(promise, "恢复失败，原有记录仍可使用") {
@@ -275,51 +307,10 @@ internal class LocalDataModule(context: ReactApplicationContext) : ReactContextB
     }
   }
 
-  @ReactMethod fun selectDate(initial: String, promise: Promise) {
-    val activity = reactApplicationContext.currentActivity
-    if (activity == null) {
-      promise.reject("NO_ACTIVITY", "无法打开日期选择器")
-      return
-    }
-    activity.runOnUiThread {
-      val now = Calendar.getInstance()
-      val values = initial.split("-").mapNotNull(String::toIntOrNull)
-      val date = if (values.size == 3 && values[1] in 1..12 && values[2] in 1..31) values
-        else listOf(now.get(Calendar.YEAR), now.get(Calendar.MONTH) + 1, now.get(Calendar.DAY_OF_MONTH))
-      val palette = pickerPalette
-      val dialog = DatePickerDialog(activity, palette.theme, { _, year, month, day ->
-        promise.resolve(String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, day))
-      }, date[0], date[1] - 1, date[2])
-      dialog.setOnDismissListener { promise.resolve(null) }
-      showDateTimePicker(dialog, palette)
-      dialog.datePicker.layoutParams?.let { params ->
-        params.width = ViewGroup.LayoutParams.MATCH_PARENT
-        dialog.datePicker.layoutParams = params
-      }
-    }
-  }
-
   @ReactMethod fun readLicenses(promise: Promise) =
     perform(promise, "无法读取开源许可") {
       reactApplicationContext.assets.open("sqlcipher-license.txt").bufferedReader().use { it.readText() }
     }
-
-  @ReactMethod fun selectTime(initial: Int, promise: Promise) {
-    val activity = reactApplicationContext.currentActivity
-    if (activity == null) {
-      promise.reject("NO_ACTIVITY", "无法打开时间选择器")
-      return
-    }
-    activity.runOnUiThread {
-      val minute = initial.coerceIn(0, 1439)
-      val palette = pickerPalette
-      val dialog = TimePickerDialog(activity, palette.theme, { _, hour, minuteOfHour ->
-        promise.resolve(hour * 60 + minuteOfHour)
-      }, minute / 60, minute % 60, true)
-      dialog.setOnDismissListener { promise.resolve(null) }
-      showDateTimePicker(dialog, palette)
-    }
-  }
 
   @ReactMethod fun clear(promise: Promise) =
     perform(promise, "无法清除本机数据") {

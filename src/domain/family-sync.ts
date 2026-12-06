@@ -211,7 +211,20 @@ function validRecord(
     );
   }
   if (!validId(row.babyId)) return false;
-  if (table === 'reminders') return typeof row.title === 'string';
+  if (table === 'reminders') {
+    if (typeof row.title !== 'string') return false;
+    if (row.supplement === undefined) return true;
+    if (!row.supplement || typeof row.supplement !== 'object') return false;
+    const config = row.supplement as Record<string, unknown>;
+    return typeof row.id === 'string' && row.id.startsWith('supplement-') &&
+      validId(config.deviceId) && typeof config.token === 'string' &&
+      /^[A-Za-z0-9_-]{1,160}$/.test(config.token) &&
+      typeof config.at === 'number' && Number.isSafeInteger(config.at) && config.at > 0 &&
+      (config.mode === 'alarm' || config.mode === 'notification') &&
+      (config.feedId === undefined || validId(config.feedId)) &&
+      (config.expectedAmount === undefined || (typeof config.expectedAmount === 'number' &&
+        Number.isFinite(config.expectedAmount) && config.expectedAmount > 0));
+  }
   const date = table === 'plans' ? row.from : row.date;
   if (typeof date !== 'string' || !parseDate(date)) return false;
   if (table === 'measurements') {

@@ -79,6 +79,7 @@ export function groupReminders(
   };
   const tasks = new Map<string, Reminder[]>();
   for (const reminder of reminders) {
+    if (reminder.supplement) continue;
     const key = reminder.batchId ?? reminder.id;
     const assignments = tasks.get(key);
     if (assignments) assignments.push(reminder);
@@ -161,33 +162,20 @@ export function TodayReminders({
 }) {
   const theme = useTheme();
   const showNotice = useNotice();
-  const due = [
-    ...groups.overdue.slice(0, groups.today.length ? 1 : 2),
-    ...groups.today,
-  ].slice(0, 2);
-  const shown = new Set<string>();
   const multiple = babies.size > 1;
-  const candidates = multiple
-    ? [
-        ...groups.overdue,
-        ...groups.today,
-        ...groups.upcoming,
-        ...groups.unscheduled,
-      ].filter(({ assignments, status }) => {
-        const ids = assignments
-          .filter(assignment => !assignment.completed)
-          .map(assignment => assignment.babyId);
-        const sharedDue =
-          assignments.length > 1 &&
-          (status === 'today' || status === 'overdue');
-        if (!sharedDue && ids.every(id => shown.has(id))) return false;
-        ids.forEach(id => shown.add(id));
-        return true;
-      })
-    : due.length
-    ? due
-    : [...groups.upcoming, ...groups.unscheduled].slice(0, 1);
-  const preview = groupScope ? candidates.slice(0, 1) : candidates;
+  const pending = [
+    ...groups.overdue,
+    ...groups.today,
+    ...groups.upcoming,
+    ...groups.unscheduled,
+  ];
+  const preview = [
+    ...groups.overdue.slice(0, 1),
+    ...groups.today,
+    ...groups.overdue.slice(1),
+    ...groups.upcoming,
+    ...groups.unscheduled,
+  ].slice(0, 2);
   const hasDue = groups.overdue.length > 0 || groups.today.length > 0;
   const overdue = groups.overdue.length > 0;
   const manageLabel = preview.length ? '全部待办' : '设置提醒';
@@ -221,7 +209,7 @@ export function TodayReminders({
           ]}
         >
           <Words strong size={13} color={theme.green}>
-            {manageLabel} ›
+            {pending.length ? `全部 ${pending.length} 项 ›` : '设置提醒 ›'}
           </Words>
         </Pressable>
       </View>

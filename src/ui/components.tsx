@@ -260,6 +260,7 @@ export function Button({
   expanded,
   disabled = false,
   fill = false,
+  grow = false,
   accessibilityLabel,
   icon,
   iconPosition = 'above',
@@ -274,6 +275,7 @@ export function Button({
   expanded?: boolean;
   disabled?: boolean;
   fill?: boolean;
+  grow?: boolean;
   accessibilityLabel?: string;
   icon?: ReactNode;
   iconPosition?: 'above' | 'leading';
@@ -309,6 +311,7 @@ export function Button({
             : styles.iconButton),
         {
           flex: fill ? 1 : undefined,
+          flexGrow: grow ? 1 : undefined,
           minWidth: fill ? 0 : undefined,
           backgroundColor:
             colors?.background ??
@@ -525,7 +528,16 @@ export function Sheet({
             {children}
           </ScrollView>
           {!!footer && (
-            <SafeAreaView edges={['bottom']} style={[styles.sheetFooter, { backgroundColor: t.card, borderColor: t.line }]}>
+            <SafeAreaView
+              edges={['bottom']}
+              style={[
+                styles.sheetFooter,
+                {
+                  backgroundColor: t.glass ? '#F4FBF8EB' : t.card,
+                  borderColor: t.glass ? '#DCE8E2' : t.line,
+                },
+              ]}
+            >
               {footer}
             </SafeAreaView>
           )}

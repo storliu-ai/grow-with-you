@@ -14,10 +14,9 @@ import {
   timeLabel,
   type Precision,
 } from '../domain/records';
-import { selectTime } from '../storage/local';
-import { Button, layout, useTheme, Words } from '../ui/components';
+import { Button, layout, Sheet, useTheme, Words } from '../ui/components';
 import { Glyph } from '../ui/icons';
-import { useNotice } from '../ui/notice';
+import { clockFields, clockMinute, ReminderClock } from './reminder-clock';
 
 const dayParts = ['凌晨', '上午', '下午', '晚上'];
 const hoursPerPart = 6;
@@ -207,18 +206,27 @@ export function TimeSummary({
   hint,
   accessibilityLabel,
   expanded,
+  compact = false,
   disabled = false,
   onPress,
+  detailsAction,
 }: {
   value: string;
   hint: string;
   accessibilityLabel: string;
   expanded?: boolean;
+  compact?: boolean;
   disabled?: boolean;
   onPress: () => void;
+  detailsAction?: { expanded: boolean; onPress: () => void };
 }) {
   const theme = useTheme();
-  return (
+  const compactSurface = theme.glass ? '#F7FDFC' : theme.card;
+  const cardColors = {
+    backgroundColor: compact ? compactSurface : theme.surfaceSoft,
+    borderColor: theme.line,
+  };
+  const summary = (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
@@ -226,12 +234,10 @@ export function TimeSummary({
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
-        styles.summary,
-        {
-          backgroundColor: theme.surfaceSoft,
-          borderColor: theme.line,
-          opacity: pressed ? 0.78 : 1,
-        },
+        styles.summaryContent,
+        compact && styles.compactSummary,
+        detailsAction ? layout.grow : [styles.summary, cardColors],
+        { opacity: pressed ? 0.78 : 1 },
       ]}
     >
       <Glyph name="clock" color={theme.muted} size={18} />
@@ -248,9 +254,80 @@ export function TimeSummary({
       </Words>
     </Pressable>
   );
+  if (!detailsAction) return summary;
+  return (
+    <View
+      style={[
+        layout.row,
+        styles.summary,
+        styles.summaryWithDetails,
+        cardColors,
+      ]}
+    >
+      {summary}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="修改精确时间和备注"
+        accessibilityState={{ expanded: detailsAction.expanded, disabled }}
+        disabled={disabled}
+        onPress={detailsAction.onPress}
+        style={({ pressed }) => [
+          styles.summaryDetails,
+          {
+            borderLeftColor: compact && !theme.isDark ? '#DCE7E0' : theme.line,
+            opacity: pressed ? 0.78 : 1,
+          },
+        ]}
+      >
+        <Glyph name="edit" size={14} color={theme.green} />
+        <Words strong size={12} color={theme.green}>
+          {detailsAction.expanded ? '收起详情' : '时间 / 备注'}
+        </Words>
+      </Pressable>
+    </View>
+  );
 }
 
 type TimePrecision = 'hour' | 'minute';
+
+function MinutePicker({
+  label,
+  initial,
+  onSelect,
+  onClose,
+}: {
+  label: string;
+  initial: number;
+  onSelect: (value: number) => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState(() => clockFields(initial));
+  const minute = clockMinute(draft);
+  return (
+    <Sheet title={label} onClose={onClose}>
+      <ReminderClock
+        label={label}
+        value={draft}
+        onChange={setDraft}
+        hideLabel
+      />
+      <View style={[layout.row, styles.minuteActions]}>
+        <Button
+          label="确定"
+          tone="primary"
+          pill
+          disabled={minute === undefined}
+          onPress={() => {
+            if (minute !== undefined) {
+              Keyboard.dismiss();
+              onSelect(minute);
+            }
+          }}
+        />
+      </View>
+    </Sheet>
+  );
+}
 
 export function TimePicker({
   label,
@@ -272,7 +349,6 @@ export function TimePicker({
   date?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const showNotice = useNotice();
   const hourMode = precision === 'hour';
   const currentHour = value === undefined ? undefined : Math.floor(value / 60);
   const time =
@@ -317,21 +393,11 @@ export function TimePicker({
           accessibilityLabel={
             time ? `${label} ${time}` : `${label}，${buttonLabel}`
           }
-          expanded={hourMode ? expanded : undefined}
-          selected={expanded && hourMode}
+          expanded={expanded}
+          selected={expanded}
           onPress={() => {
             Keyboard.dismiss();
-            if (hourMode) {
-              setExpanded(open => !open);
-              return;
-            }
-            selectTime(value ?? suggested ?? minuteOf())
-              .then(picked => {
-                if (picked !== null) {
-                  change(picked);
-                }
-              })
-              .catch(() => showNotice('无法打开时间选择器'));
+            setExpanded(open => !open);
           }}
         />
         {allowEmpty && value !== undefined && (
@@ -352,11 +418,23 @@ export function TimePicker({
           }}
         />
       )}
+      {expanded && !hourMode && (
+        <MinutePicker
+          label={label}
+          initial={value ?? suggested ?? minuteOf()}
+          onSelect={minute => {
+            change(minute);
+            setExpanded(false);
+          }}
+          onClose={() => setExpanded(false)}
+        />
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  minuteActions: { justifyContent: 'flex-end' },
   hourGrid: { flexDirection: 'row', flexWrap: 'wrap' },
   hourCell: { height: hourRowHeight, width: '33.333%', padding: 3 },
   hourTile: {
@@ -366,13 +444,23 @@ const styles = StyleSheet.create({
     borderRadius: 15,
     borderWidth: 1,
   },
-  summary: {
+  summary: { borderRadius: 15, borderWidth: 1 },
+  summaryWithDetails: { gap: 0 },
+  summaryContent: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 13,
     paddingVertical: 11,
-    borderRadius: 15,
-    borderWidth: 1,
     gap: 10,
+  },
+  compactSummary: { paddingVertical: 8 },
+  summaryDetails: {
+    alignSelf: 'stretch',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexDirection: 'row',
+    gap: 4,
+    paddingHorizontal: 10,
+    borderLeftWidth: 1,
   },
 });

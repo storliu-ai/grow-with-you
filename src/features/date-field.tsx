@@ -1,9 +1,9 @@
+import { useState } from 'react';
 import { Keyboard, StyleSheet, View } from 'react-native';
 import { dateKey, parseDate } from '../domain/records';
-import { selectDate } from '../storage/local';
 import { Button, Field, layout, useTheme, Words } from '../ui/components';
 import { Glyph } from '../ui/icons';
-import { useNotice } from '../ui/notice';
+import { DateCalendar } from './date-calendar';
 
 export function DateField({
   label,
@@ -21,7 +21,7 @@ export function DateField({
   disabled?: boolean;
 }) {
   const theme = useTheme();
-  const showNotice = useNotice();
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const today = dateKey();
   const parsed = parseDate(value);
   const future = pastOnly && value > today;
@@ -31,17 +31,6 @@ export function DateField({
       : future
       ? '请选择今天或更早的日期'
       : undefined;
-  const pickDate = () => {
-    Keyboard.dismiss();
-    selectDate(parsed && !future ? value : today)
-      .then(picked => {
-        if (picked) {
-          change(picked);
-        }
-      })
-      .catch(() => showNotice('无法打开日期选择器'));
-  };
-
   return (
     <View style={styles.field}>
       <Words size={13} strong>
@@ -69,7 +58,10 @@ export function DateField({
           icon={<Glyph name="calendar" color={theme.green} />}
           iconPosition="leading"
           disabled={disabled}
-          onPress={pickDate}
+          onPress={() => {
+            Keyboard.dismiss();
+            setCalendarOpen(true);
+          }}
         />
       </View>
       {!!error && (
@@ -79,6 +71,21 @@ export function DateField({
         >
           {error}
         </Words>
+      )}
+      {calendarOpen && !disabled && (
+        <DateCalendar
+          title={`选择${label}`}
+          selected={parsed && !future ? value : today}
+          today={today}
+          minDate="1000-01-01"
+          maxDate={pastOnly ? today : '9999-12-31'}
+          todayLabel="选今天"
+          onSelect={date => {
+            setCalendarOpen(false);
+            change(date);
+          }}
+          onClose={() => setCalendarOpen(false)}
+        />
       )}
     </View>
   );

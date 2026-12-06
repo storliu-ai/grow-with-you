@@ -1,7 +1,6 @@
 import { NativeModules } from 'react-native';
-import type { Appearance, Data } from '../domain/records';
-
-type PickerAppearance = Exclude<Appearance, 'system'>;
+import type { Data } from '../domain/records';
+import type { SupplementDevice } from '../domain/supplement';
 
 const tables = [
   'babies',
@@ -27,10 +26,12 @@ interface NativeData {
     date: string,
     minute: number,
   ): Promise<boolean>;
-  selectDate(initial: string): Promise<string | null>;
-  selectTime(initial: number): Promise<number | null>;
-  setPickerAppearance?(appearance: PickerAppearance): void;
   readLicenses(): Promise<string>;
+  getSupplementDevice?(): Promise<SupplementDevice>;
+  setSupplementEnabled?(enabled: boolean): Promise<SupplementDevice>;
+  openSupplementAlarmSettings?(): Promise<void>;
+  openSupplementFullScreenSettings?(): Promise<void>;
+  stopSupplementAlarm?(id: string, token: string): Promise<void>;
   replace(data: string): Promise<void>;
   exportBackup(password: string): Promise<boolean | null>;
   previewBackup(
@@ -115,15 +116,6 @@ export async function restoreBackup(data: Data): Promise<void> {
   await module().replace(JSON.stringify(data));
 }
 
-export async function selectDate(initial: string): Promise<string | null> {
-  return module().selectDate(initial);
-}
-
-export function setPickerAppearance(appearance: PickerAppearance) {
-  const native = NativeModules.GrowLocalData as NativeData | undefined;
-  native?.setPickerAppearance?.(appearance);
-}
-
 export async function selectAvatarPhoto(): Promise<string | null> {
   return module().selectAvatarPhoto();
 }
@@ -136,10 +128,26 @@ export async function addReminderToCalendar(
   return module().addReminderToCalendar(title, date, minute ?? -1);
 }
 
-export async function selectTime(initial: number): Promise<number | null> {
-  return module().selectTime(initial);
-}
-
 export async function readLicenses(): Promise<string> {
   return module().readLicenses();
+}
+
+export async function supplementDevice() {
+  return module().getSupplementDevice?.();
+}
+
+export async function setSupplementEnabled(enabled: boolean) {
+  return module().setSupplementEnabled?.(enabled);
+}
+
+export async function openSupplementAlarmSettings() {
+  await module().openSupplementAlarmSettings?.();
+}
+
+export async function openSupplementFullScreenSettings() {
+  await module().openSupplementFullScreenSettings?.();
+}
+
+export async function stopSupplementAlarm(id: string, token: string) {
+  await module().stopSupplementAlarm?.(id, token);
 }

@@ -1,8 +1,19 @@
-import { useMemo, useRef, useState } from 'react';
 import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  Animated,
+  Easing,
   PanResponder,
   Pressable,
+  ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
@@ -23,12 +34,14 @@ import {
   type Kind,
   type Precision,
   type Settings,
+  type SupplementMode,
 } from '../domain/records';
 import {
   Button,
   Field,
   layout,
   PromptInput,
+  Sheet,
   useTheme,
   Words,
 } from '../ui/components';
@@ -55,6 +68,170 @@ function snapSlider(value: number): number {
   return Math.round(clamped / STEP_ML) * STEP_ML;
 }
 
+function milkProgress(amount: number): number {
+  return Math.max(0, Math.min(1, (amount - MIN_ML) / (MAX_ML - MIN_ML)));
+}
+
+function milkAmountAt(position: number): number {
+  return snapSlider(MIN_ML + position * (MAX_ML - MIN_ML));
+}
+
+function MilkVolumeSlider({
+  amount,
+  onChange,
+}: {
+  amount: number;
+  onChange: (value: number) => void;
+}) {
+  const theme = useTheme();
+  const [width, setWidth] = useState(0);
+  const thumbProgress = useRef(
+    new Animated.Value(milkProgress(amount)),
+  ).current;
+  const selectedAmount = useRef(amount);
+  const dragging = useRef(false);
+  const trackOrigin = useRef(0);
+  const thumbX = useMemo(
+    () =>
+      thumbProgress.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0, width],
+      }),
+    [thumbProgress, width],
+  );
+  const settleAt = useCallback(
+    (value: number) => {
+      Animated.timing(thumbProgress, {
+        toValue: milkProgress(value),
+        duration: 140,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    },
+    [thumbProgress],
+  );
+  useLayoutEffect(() => {
+    if (amount !== selectedAmount.current) {
+      selectedAmount.current = amount;
+      if (!dragging.current) settleAt(amount);
+    }
+  }, [amount, settleAt]);
+
+  const selectAmount = useCallback(
+    (value: number) => {
+      if (selectedAmount.current === value) return;
+      selectedAmount.current = value;
+      onChange(value);
+    },
+    [onChange],
+  );
+  const positionAt = useCallback(
+    (x: number) => Math.max(0, Math.min(1, x / width)),
+    [width],
+  );
+  const pan = useMemo(() => {
+    const follow = (x: number) => {
+      const position = positionAt(x);
+      thumbProgress.setValue(position);
+      selectAmount(milkAmountAt(position));
+    };
+    const finish = () => {
+      dragging.current = false;
+      settleAt(selectedAmount.current);
+    };
+    return PanResponder.create({
+      onMoveShouldSetPanResponderCapture: (_, gesture) =>
+        width > 0 &&
+        gesture.numberActiveTouches === 1 &&
+        Math.abs(gesture.dx) > 5 &&
+        Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.2,
+      onPanResponderGrant: event => {
+        dragging.current = true;
+        const { pageX, locationX } = event.nativeEvent;
+        trackOrigin.current = pageX - locationX;
+        follow(locationX);
+      },
+      onPanResponderMove: (_, gesture) =>
+        follow(gesture.moveX - trackOrigin.current),
+      onPanResponderRelease: event => {
+        follow(event.nativeEvent.pageX - trackOrigin.current);
+        finish();
+      },
+      onPanResponderTerminate: finish,
+    });
+  }, [positionAt, selectAmount, settleAt, thumbProgress, width]);
+  const pickAmount = (value: number) => {
+    selectAmount(value);
+    settleAt(value);
+  };
+
+  return (
+    <View style={styles.sliderSection}>
+      <View
+        onLayout={event => setWidth(event.nativeEvent.layout.width)}
+        style={styles.sliderHit}
+        {...pan.panHandlers}
+      >
+        <View
+          pointerEvents="none"
+          style={[styles.sliderTrack, { backgroundColor: theme.creamBorder }]}
+        >
+          <Animated.View
+            style={[
+              styles.sliderFill,
+              {
+                backgroundColor: theme.amberAccent,
+                transform: [{ scaleX: thumbProgress }],
+              },
+            ]}
+          />
+        </View>
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.sliderThumb,
+            {
+              backgroundColor: theme.isDark ? theme.card : '#FFFFFF',
+              borderColor: theme.amberAccent,
+              transform: [{ translateX: thumbX }],
+            },
+          ]}
+        >
+          {theme.isPanda && <MiniPandaFace size={22} />}
+        </Animated.View>
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          accessibilityRole="adjustable"
+          accessibilityLabel="奶量滑条"
+          accessibilityValue={{
+            min: MIN_ML,
+            max: MAX_ML,
+            now: Math.max(MIN_ML, Math.min(MAX_ML, amount)),
+            text: `${amount} mL`,
+          }}
+          accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+          onAccessibilityAction={event => {
+            const step =
+              event.nativeEvent.actionName === 'increment' ? STEP_ML : -STEP_ML;
+            pickAmount(snapSlider(amount + step));
+          }}
+          onPress={event => {
+            if (width > 0)
+              pickAmount(milkAmountAt(positionAt(event.nativeEvent.locationX)));
+          }}
+        />
+      </View>
+      <View style={styles.tickRow}>
+        {[30, 60, 90, 120, 150, 180, 210, 240].map(value => (
+          <Words key={value} size={10} muted>
+            {value}
+          </Words>
+        ))}
+      </View>
+    </View>
+  );
+}
+
 export function QuickFeedForm({
   babyId,
   birth,
@@ -63,9 +240,14 @@ export function QuickFeedForm({
   initialDate,
   initialKind,
   lastMilkAmount,
+  renderSupplementPanel,
+  supplementTime,
+  supplementAmount,
+  fromSupplement = false,
+  editSupplement = false,
   onSave,
   onSaveSlots,
-  onOpenRecords,
+  onFooterChange,
 }: {
   babyId: string;
   birth: string;
@@ -74,9 +256,19 @@ export function QuickFeedForm({
   initialDate: string;
   initialKind?: Kind;
   lastMilkAmount?: number;
-  onSave: (event: CareEvent) => Promise<boolean>;
+  renderSupplementPanel?: (
+    amount: number | undefined,
+    expanded: boolean,
+    header: (accent: string, soft: string, mode?: SupplementMode) => ReactNode,
+    buildFeed: () => CareEvent | undefined,
+  ) => ReactNode;
+  supplementTime?: string;
+  supplementAmount?: number;
+  fromSupplement?: boolean;
+  editSupplement?: boolean;
+  onSave: (event: CareEvent, supplement?: boolean) => Promise<boolean>;
   onSaveSlots: (events: CareEvent[]) => Promise<boolean>;
-  onOpenRecords?: () => void;
+  onFooterChange?: (footer?: ReactNode) => void;
 }) {
   const theme = useTheme();
   const { submit, saving, saveError } = useRecordSave();
@@ -96,16 +288,24 @@ export function QuickFeedForm({
   const [chosenKind, setKind] = useState<Kind>(defaultKind);
   const kind = availableKinds.includes(chosenKind) ? chosenKind : defaultKind;
   const [amount, setAmount] = useState<number>(
-    lastMilkAmount && lastMilkAmount > 0 ? lastMilkAmount : 150,
+    fromSupplement || editSupplement
+      ? supplementAmount ?? 0
+      : lastMilkAmount && lastMilkAmount > 0
+      ? lastMilkAmount
+      : 150,
   );
-  const [exactMode, setExactMode] = useState(false);
+  const [exactMode, setExactMode] = useState(
+    amount > MAX_ML || (amount > 0 && amount < MIN_ML),
+  );
   const [exactText, setExactText] = useState(String(amount));
   const [side, setSide] = useState('');
   const [breastDuration, setBreastDuration] = useState('15');
   const [solidName, setSolidName] = useState('');
   const [solidAmount, setSolidAmount] = useState('');
   const [solidUnit, setSolidUnit] = useState('');
-  const defaultPrecision: Precision = selectedPrecision(settings, defaultKind);
+  const defaultPrecision: Precision = fromSupplement
+    ? 'minute'
+    : selectedPrecision(settings, defaultKind);
   const [precision, setPrecision] = useState<'hour' | 'minute'>(
     defaultPrecision === 'minute' ? 'minute' : 'hour',
   );
@@ -115,54 +315,36 @@ export function QuickFeedForm({
   });
   const [showTime, setShowTime] = useState(false);
   const [showSlots, setShowSlots] = useState(false);
+  const [showSupplement, setShowSupplement] = useState(editSupplement);
+  const [attachSupplement, setAttachSupplement] = useState(fromSupplement);
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
 
-  const trackWidth = useRef(240);
-  const trackOriginX = useRef(0);
-  const trackRef = useRef<View>(null);
-
   const isMilk = isMilkKind(kind);
   const isLiquid = isMilk || kind === 'water';
+  const compactFeeding = !groupBirths && (isMilk || kind === 'breast');
+  const canSetSupplement = renderSupplementPanel && compactFeeding;
+  const supplementExpanded = !!canSetSupplement && showSupplement;
+  const editingReminder = supplementExpanded && !!supplementTime;
+  const asSupplement = isMilk && !!supplementTime && attachSupplement;
+  const slotMode = isMilk && !groupBirths && !asSupplement;
 
-  const updateAmount = (next: number) => {
+  const updateAmount = useCallback((next: number) => {
     const clean = clampMilk(next);
     setAmount(clean);
     setExactText(clean > 0 ? String(clean) : '');
     setError('');
-  };
-
-  const pan = useMemo(() => {
-    const applyTouch = (pageX: number) => {
-      if (!trackWidth.current) {
-        return;
-      }
-      const ratio = Math.max(
-        0,
-        Math.min(1, (pageX - trackOriginX.current) / trackWidth.current),
-      );
-      const next = snapSlider(MIN_ML + ratio * (MAX_ML - MIN_ML));
-      setAmount(next);
-      setExactText(String(next));
-      setError('');
-    };
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onPanResponderGrant: event => {
-        trackRef.current?.measureInWindow(x => {
-          trackOriginX.current = x;
-          applyTouch(event.nativeEvent.pageX);
-        });
-      },
-      onPanResponderMove: (_, gesture) => applyTouch(gesture.moveX),
-    });
   }, []);
 
   const switchKind = (nextKind: Kind) => {
+    if (showSupplement && !isMilkKind(nextKind) && nextKind !== 'breast') {
+      setShowSupplement(false);
+    }
     setKind(nextKind);
     setError('');
-    const pref = selectedPrecision(settings, nextKind);
+    const pref = fromSupplement
+      ? 'minute'
+      : selectedPrecision(settings, nextKind);
     if (pref === 'hour' || pref === 'minute') {
       setPrecision(pref);
     }
@@ -258,10 +440,6 @@ export function QuickFeedForm({
     };
   };
 
-  const sliderRatio = Math.max(
-    0,
-    Math.min(1, (amount - MIN_ML) / (MAX_ML - MIN_ML)),
-  );
   const bottleFillPct = Math.max(8, Math.min(92, (amount / MAX_ML) * 86 + 6));
 
   const saveLabel = isLiquid
@@ -273,47 +451,70 @@ export function QuickFeedForm({
       ? `保存 · ${amount} mL`
       : '保存'
     : '保存';
+  const reminderAmount = exactMode ? Number(exactText) : amount;
   const groupAmount = exactMode
     ? exactText.trim()
     : amount > 0
     ? String(amount)
     : '';
+  const activeSave = useRef(() => {});
+  useLayoutEffect(() => {
+    activeSave.current = () => {
+      const event = buildEvent();
+      if (event) {
+        submit(() => (asSupplement ? onSave(event, true) : onSave(event)));
+      }
+    };
+  });
+  const save = useCallback(() => activeSave.current(), []);
+  const regularSaveLabel = groupBirths
+    ? `${togetherLabel(groupBirths.length)}${
+        isLiquid && groupAmount ? ` · 各 ${groupAmount} mL` : ''
+      }`
+    : saveLabel;
+  const regularSave = useMemo(
+    () => (
+      <Button
+        label={regularSaveLabel}
+        tone="primary"
+        disabled={saving}
+        onPress={save}
+      />
+    ),
+    [regularSaveLabel, save, saving],
+  );
+  useLayoutEffect(() => {
+    if (!supplementExpanded)
+      onFooterChange?.(showSlots ? undefined : regularSave);
+  }, [onFooterChange, regularSave, showSlots, supplementExpanded]);
+  useLayoutEffect(() => () => onFooterChange?.(), [onFooterChange]);
 
   const timeFields = (
     <>
       <TimeSummary
         value={recordTimeSummary(date, minute, precision)}
         hint={
-          isMilk && !groupBirths
+          slotMode
             ? '选择一个或多个时段'
             : showTime
             ? '点击收起'
             : '点此修改时间或添加备注'
         }
         accessibilityLabel={
-          isMilk && !groupBirths
-            ? '选择喂养时段，可多选'
-            : '修改日期、时间或备注'
+          slotMode ? '选择喂养时段，可多选' : '修改日期、时间或备注'
         }
-        expanded={isMilk && !groupBirths ? undefined : showTime}
+        expanded={slotMode ? undefined : showTime}
+        compact={compactFeeding}
         disabled={saving}
         onPress={() =>
-          isMilk && !groupBirths
-            ? setShowSlots(true)
-            : setShowTime(open => !open)
+          slotMode ? setShowSlots(true) : setShowTime(open => !open)
+        }
+        detailsAction={
+          slotMode
+            ? { expanded: showTime, onPress: () => setShowTime(open => !open) }
+            : undefined
         }
       />
-
-      {isMilk && !groupBirths && (
-        <View style={layout.wrap}>
-          <Button
-            label={showTime ? '收起详情' : '精确时间和备注'}
-            expanded={showTime}
-            disabled={saving}
-            onPress={() => setShowTime(open => !open)}
-          />
-        </View>
-      )}
 
       {showTime && (
         <View style={layout.stack}>
@@ -356,88 +557,136 @@ export function QuickFeedForm({
     </>
   );
 
-  if (showSlots) {
-    return (
-      <MilkSlots
-        babyId={babyId}
-        birth={birth}
-        groupBirths={groupBirths}
-        initialDate={date}
-        initialKind={kind}
-        initialHour={Math.floor((minute ?? minuteOf()) / 60)}
-        onSave={onSaveSlots}
-        onBack={() => setShowSlots(false)}
-      />
-    );
+  const closeSlots = () => setShowSlots(false);
+  const slotsForm = showSlots && (
+    <MilkSlots
+      babyId={babyId}
+      birth={birth}
+      groupBirths={groupBirths}
+      initialDate={date}
+      initialKind={kind}
+      initialHour={Math.floor((minute ?? minuteOf()) / 60)}
+      onSave={onSaveSlots}
+      onBack={closeSlots}
+    />
+  );
+  if (showSlots && !supplementExpanded) {
+    return slotsForm;
   }
 
-  return (
-    <View style={layout.stack}>
-      {onOpenRecords && (
-        <View style={layout.wrap}>
-          <Button label="瓶喂记录" disabled={saving} onPress={onOpenRecords} />
-        </View>
-      )}
-      <View
-        style={[
-          styles.kindSegment,
-          { backgroundColor: theme.surfaceSoft, borderColor: theme.line },
-          theme.glass && glassStyles.raised,
-        ]}
-      >
-        {availableKinds
-          .filter(k => !groupBirths || k !== 'water')
-          .map(k => {
-            const combined = !!groupBirths && k === 'solid';
-            const active = kind === k || (combined && kind === 'water');
-            const shortLabel =
-              k === 'formula'
-                ? '配方奶'
-                : k === 'breast'
-                ? '亲喂'
-                : combined
-                ? '辅食/水'
-                : kinds[k].label;
-            return (
-              <Button
-                key={k}
-                label={shortLabel}
-                accessibilityLabel={combined ? '辅食或饮水' : kinds[k].label}
-                fill={!!groupBirths}
-                selected={active}
-                pill
-                compact
-                onPress={() =>
-                  switchKind(combined && kind === 'water' ? 'water' : k)
-                }
-              />
-            );
-          })}
-      </View>
+  const amountPresets = (planned: boolean) => (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      contentContainerStyle={styles.presetRow}
+    >
+      {(isMilk || planned ? [...milkPresets, 0] : milkPresets).map(value => {
+        const label = value ? `${value} mL` : planned ? '不设奶量' : '不记奶量';
+        const selected = exactMode
+          ? exactText.trim() === (value ? String(value) : '')
+          : amount === value;
+        const surface = value
+          ? theme.isDark
+            ? theme.card
+            : '#FEFFFE'
+          : theme.surfaceSoft;
+        const border = value || theme.isDark ? theme.line : '#9CB3A7';
+        const labelColor = selected
+          ? theme.green
+          : value
+          ? theme.ink
+          : theme.muted;
+        return (
+          <Pressable
+            key={value}
+            accessibilityRole="button"
+            accessibilityLabel={label}
+            accessibilityState={{ selected }}
+            hitSlop={{ top: 4, bottom: 4 }}
+            onPress={() => {
+              setExactMode(false);
+              updateAmount(value);
+            }}
+            style={({ pressed }) => [
+              styles.preset,
+              value === 0
+                ? styles.unsetPreset
+                : !theme.isDark && styles.presetShadow,
+              {
+                backgroundColor: selected ? theme.greenSoft : surface,
+                borderColor: selected ? theme.green : border,
+                opacity: pressed ? 0.75 : 1,
+              },
+            ]}
+          >
+            <Words strong size={value ? 13 : 11.5} color={labelColor}>
+              {value || label}
+              {!!value && (
+                <Words size={10} color={selected ? theme.green : theme.muted}>
+                  {' mL'}
+                </Words>
+              )}
+            </Words>
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  );
 
-      {groupBirths && (kind === 'solid' || kind === 'water') && (
-        <View style={layout.row}>
+  const feedingControls = (reminderMode = false) => (
+    <>
+      {!reminderMode && isMilk && !!supplementTime && (
+        <View style={layout.wrap}>
           <Button
-            label="辅食"
-            selected={kind === 'solid'}
+            label="本次是补奶"
             compact
-            onPress={() => switchKind('solid')}
-          />
-          <Button
-            label="饮水"
-            selected={kind === 'water'}
-            compact
-            onPress={() => switchKind('water')}
+            pill
+            selected={attachSupplement}
+            onPress={() => {
+              setAttachSupplement(!attachSupplement);
+              if (attachSupplement) return;
+              if (supplementAmount !== undefined) {
+                setAmount(supplementAmount);
+                setExactText(String(supplementAmount));
+                setExactMode(
+                  supplementAmount > MAX_ML || supplementAmount < MIN_ML,
+                );
+              }
+              if (date === dateKey()) {
+                setPrecision('minute');
+                setMinute(minuteOf());
+              }
+            }}
           />
         </View>
       )}
+      {!reminderMode &&
+        groupBirths &&
+        (kind === 'solid' || kind === 'water') && (
+          <View style={layout.row}>
+            <Button
+              label="辅食"
+              selected={kind === 'solid'}
+              compact
+              onPress={() => switchKind('solid')}
+            />
+            <Button
+              label="饮水"
+              selected={kind === 'water'}
+              compact
+              onPress={() => switchKind('water')}
+            />
+          </View>
+        )}
 
       {!groupBirths && timeFields}
 
-      {isLiquid && !exactMode && (
+      {(isLiquid || editingReminder) && !exactMode && (
         <View
           style={[
             styles.bottleStage,
+            compactFeeding && styles.compactBottleStage,
             {
               backgroundColor:
                 theme.isPanda && !theme.glass ? theme.surfaceSoft : theme.cream,
@@ -447,6 +696,16 @@ export function QuickFeedForm({
           ]}
         >
           {theme.glass && <GlassTint tone="cream" />}
+          {editingReminder && (
+            <View style={[layout.row, layout.space]}>
+              <Words strong size={13} color={theme.amber}>
+                预计补奶量
+              </Words>
+              <Words size={11.5} muted>
+                mL · 选填
+              </Words>
+            </View>
+          )}
           <View style={styles.bottleMainRow}>
             <View accessibilityElementsHidden style={styles.bottleGraphic}>
               <View style={styles.bottleNipple} />
@@ -456,9 +715,13 @@ export function QuickFeedForm({
               <View
                 style={[
                   styles.bottleBody,
+                  compactFeeding && styles.compactBottleBody,
                   {
                     backgroundColor: theme.card,
-                    borderColor: theme.isPanda ? theme.line : theme.creamBorder,
+                    borderColor:
+                      compactFeeding && !theme.isDark
+                        ? '#DFBD86'
+                        : theme.creamBorder,
                   },
                 ]}
               >
@@ -502,9 +765,12 @@ export function QuickFeedForm({
                 onPress={() => updateAmount(amount - STEP_ML)}
                 style={({ pressed }) => [
                   styles.stepBtn,
+                  compactFeeding && styles.compactStepBtn,
                   {
-                    backgroundColor: theme.card,
-                    borderColor: theme.line,
+                    backgroundColor:
+                      compactFeeding && !theme.isDark ? '#FEFFFE' : theme.card,
+                    borderColor:
+                      compactFeeding && !theme.isDark ? '#E4C58E' : theme.line,
                     opacity: pressed ? 0.72 : 1,
                   },
                 ]}
@@ -549,9 +815,12 @@ export function QuickFeedForm({
                 onPress={() => updateAmount(amount + STEP_ML)}
                 style={({ pressed }) => [
                   styles.stepBtn,
+                  compactFeeding && styles.compactStepBtn,
                   {
-                    backgroundColor: theme.card,
-                    borderColor: theme.line,
+                    backgroundColor:
+                      compactFeeding && !theme.isDark ? '#FEFFFE' : theme.card,
+                    borderColor:
+                      compactFeeding && !theme.isDark ? '#E4C58E' : theme.line,
                     opacity: pressed ? 0.72 : 1,
                   },
                 ]}
@@ -563,63 +832,11 @@ export function QuickFeedForm({
             </View>
           </View>
 
-          <View style={styles.sliderSection}>
-            <View
-              ref={trackRef}
-              onLayout={event => {
-                trackWidth.current = event.nativeEvent.layout.width;
-              }}
-              style={styles.sliderHit}
-              {...pan.panHandlers}
-            >
-              <View
-                style={[
-                  styles.sliderTrack,
-                  {
-                    backgroundColor: theme.isPanda ? theme.tinted : theme.line,
-                  },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.sliderFill,
-                    {
-                      width: `${sliderRatio * 100}%`,
-                      backgroundColor: theme.isPanda
-                        ? theme.green
-                        : theme.amberAccent,
-                    },
-                  ]}
-                />
-              </View>
-              <View
-                pointerEvents="none"
-                style={[
-                  styles.sliderThumb,
-                  {
-                    left: `${sliderRatio * 100}%`,
-                    backgroundColor: theme.card,
-                    borderColor: theme.isPanda
-                      ? theme.green
-                      : theme.amberAccent,
-                  },
-                ]}
-              >
-                {theme.isPanda && <MiniPandaFace size={22} />}
-              </View>
-            </View>
-            <View style={styles.tickRow}>
-              {[30, 60, 90, 120, 150, 180, 210, 240].map(val => (
-                <Words key={val} size={10} muted>
-                  {val}
-                </Words>
-              ))}
-            </View>
-          </View>
+          <MilkVolumeSlider amount={amount} onChange={updateAmount} />
         </View>
       )}
 
-      {isLiquid && exactMode && (
+      {(isLiquid || editingReminder) && exactMode && (
         <View
           style={[
             styles.exactCard,
@@ -647,7 +864,9 @@ export function QuickFeedForm({
           </View>
           <View style={[layout.row, layout.space]}>
             <PromptInput
-              accessibilityLabel="实际喝下的奶量（mL）"
+              accessibilityLabel={
+                editingReminder ? '预计补奶量（mL）' : '实际喝下的奶量（mL）'
+              }
               keyboardType="decimal-pad"
               autoFocus
               value={exactText}
@@ -685,37 +904,9 @@ export function QuickFeedForm({
         </View>
       )}
 
-      {isLiquid && (
-        <View style={styles.presetRow}>
-          {milkPresets.map(val => (
-            <Button
-              key={val}
-              label={`${val} mL`}
-              selected={exactMode ? exactText === String(val) : amount === val}
-              compact
-              pill
-              onPress={() => {
-                setExactMode(false);
-                updateAmount(val);
-              }}
-            />
-          ))}
-          {isMilk && (
-            <Button
-              label="奶量未记"
-              compact
-              pill
-              selected={exactMode ? !exactText.trim() : !amount}
-              onPress={() => {
-                setExactMode(false);
-                updateAmount(0);
-              }}
-            />
-          )}
-        </View>
-      )}
+      {(editingReminder || isLiquid) && amountPresets(editingReminder)}
 
-      {kind === 'breast' && (
+      {!editingReminder && kind === 'breast' && (
         <View style={layout.stack}>
           <Words size={13} strong>
             亲喂侧别（选填）
@@ -756,7 +947,7 @@ export function QuickFeedForm({
         </View>
       )}
 
-      {kind === 'solid' && (
+      {!reminderMode && kind === 'solid' && (
         <View style={layout.stack}>
           <Field
             label="辅食名称"
@@ -785,7 +976,7 @@ export function QuickFeedForm({
         </View>
       )}
 
-      {groupBirths && timeFields}
+      {!reminderMode && groupBirths && timeFields}
 
       {!!(error || saveError) && (
         <Words size={13} strong color={theme.danger}>
@@ -793,23 +984,119 @@ export function QuickFeedForm({
         </Words>
       )}
 
-      <Button
-        label={
-          groupBirths
-            ? `${togetherLabel(groupBirths.length)}${
-                isLiquid && groupAmount ? ` · 各 ${groupAmount} mL` : ''
-              }`
-            : saveLabel
-        }
-        tone="primary"
-        disabled={saving}
-        onPress={() => {
-          const event = buildEvent();
-          if (event) {
-            submit(() => onSave(event));
-          }
+      {!reminderMode && !onFooterChange && regularSave}
+    </>
+  );
+
+  const supplementHeader = (
+    accent: string,
+    soft: string,
+    mode?: SupplementMode,
+  ) => (
+    <View style={layout.row}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="补奶提醒"
+        accessibilityState={{ expanded: showSupplement }}
+        onPress={() => setShowSupplement(open => !open)}
+        style={[layout.grow, layout.row, styles.supplementLabel]}
+      >
+        <View style={[styles.supplementIcon, { backgroundColor: soft }]}>
+          <Glyph
+            name={mode === 'alarm' ? 'alarm' : 'bell'}
+            size={17}
+            color={accent}
+          />
+        </View>
+        <Words strong size={14}>
+          补奶提醒
+        </Words>
+        {!!supplementTime && (
+          <View style={[styles.reminderTime, { backgroundColor: theme.cream }]}>
+            <Words strong size={11.5} color={theme.amber}>
+              {supplementTime}
+            </Words>
+          </View>
+        )}
+        {mode && !supplementTime && (
+          <View style={[styles.reminderTime, { backgroundColor: soft }]}>
+            <Words strong size={10.5} color={accent}>
+              {mode === 'alarm' ? '闹钟响铃' : '通知提醒'}
+            </Words>
+          </View>
+        )}
+      </Pressable>
+      <Switch
+        accessibilityLabel="设置这次补奶提醒"
+        value={showSupplement}
+        onValueChange={setShowSupplement}
+        trackColor={{
+          false: theme.isDark ? theme.line : '#CBD8D1',
+          true: accent,
         }}
+        thumbColor="#FFFFFF"
       />
+    </View>
+  );
+
+  return (
+    <View style={onFooterChange ? styles.compactSupplement : layout.stack}>
+      <View
+        style={[
+          styles.kindSegment,
+          { backgroundColor: theme.surfaceSoft, borderColor: theme.line },
+          theme.glass && glassStyles.raised,
+        ]}
+      >
+        {availableKinds
+          .filter(k => !groupBirths || k !== 'water')
+          .map(k => {
+            const combined = !!groupBirths && k === 'solid';
+            const active = kind === k || (combined && kind === 'water');
+            const shortLabel =
+              k === 'formula'
+                ? '配方奶'
+                : k === 'breast'
+                ? '亲喂'
+                : combined
+                ? '辅食/水'
+                : kinds[k].label;
+            return (
+              <Button
+                key={k}
+                label={shortLabel}
+                accessibilityLabel={combined ? '辅食或饮水' : kinds[k].label}
+                fill={!!groupBirths}
+                grow={!groupBirths}
+                selected={active}
+                pill
+                compact
+                onPress={() =>
+                  switchKind(combined && kind === 'water' ? 'water' : k)
+                }
+              />
+            );
+          })}
+      </View>
+
+      {canSetSupplement &&
+        renderSupplementPanel &&
+        renderSupplementPanel(
+          (isLiquid || editingReminder) &&
+            reminderAmount > 0 &&
+            Number.isFinite(reminderAmount)
+            ? reminderAmount
+            : undefined,
+          supplementExpanded,
+          supplementHeader,
+          buildEvent,
+        )}
+      {feedingControls(supplementExpanded)}
+      {showSlots && (
+        <Sheet title="选择喂养时段" onClose={closeSlots} compactHeader>
+          {slotsForm}
+        </Sheet>
+      )}
     </View>
   );
 }
@@ -927,11 +1214,20 @@ export function QuickDiaperGrid({
 }
 
 const styles = StyleSheet.create({
+  supplementLabel: { minHeight: 46, gap: 8 },
+  supplementIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reminderTime: { borderRadius: 10, paddingHorizontal: 6, paddingVertical: 3 },
   kindSegment: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 6,
-    padding: 5,
+    gap: 5,
+    padding: 4,
     borderRadius: 16,
     borderWidth: 1,
   },
@@ -941,6 +1237,9 @@ const styles = StyleSheet.create({
     padding: 14,
     gap: 14,
   },
+  compactBottleStage: { padding: 12, gap: 3 },
+  compactBottleBody: { height: 52 },
+  compactSupplement: { gap: 8 },
   bottleMainRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1000,6 +1299,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  compactStepBtn: { boxShadow: '0 2px 5px #7151201A' },
   amountTapArea: {
     alignItems: 'center',
     gap: 3,
@@ -1024,9 +1324,14 @@ const styles = StyleSheet.create({
     borderRadius: 99,
     overflow: 'hidden',
   },
-  sliderFill: { height: '100%', borderRadius: 99 },
+  sliderFill: {
+    height: '100%',
+    borderRadius: 99,
+    transformOrigin: 'left center',
+  },
   sliderThumb: {
     position: 'absolute',
+    left: 0,
     width: 28,
     height: 28,
     marginLeft: -14,
@@ -1040,7 +1345,19 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 2,
   },
-  presetRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  presetRow: { flexDirection: 'row', flexGrow: 1, gap: 6, paddingVertical: 3 },
+  preset: {
+    flexGrow: 1,
+    minHeight: 34,
+    paddingHorizontal: 6,
+    paddingVertical: 5,
+    borderRadius: 11,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  presetShadow: { boxShadow: '0 2px 5px #344D4815' },
+  unsetPreset: { borderStyle: 'dashed' },
   exactCard: {
     borderRadius: 18,
     borderWidth: 2,

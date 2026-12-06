@@ -220,6 +220,7 @@ function TimeGroup({
   date,
   continues = false,
   renderRecord,
+  supplements,
 }: {
   label: string;
   rangeLabel?: string;
@@ -227,10 +228,13 @@ function TimeGroup({
   date: string;
   continues?: boolean;
   renderRecord: (event: CareEvent, timeText?: string) => ReactNode;
+  supplements: ReadonlyMap<string, CareEvent[]>;
 }) {
   const theme = useTheme();
   const [expanded, setExpanded] = useState(true);
   const multiple = entries.length > 1;
+  const count = entries.reduce((total, event) =>
+    total + 1 + (supplements.get(event.id)?.length ?? 0), 0);
   const marker = (
     <Words strong size={13}>
       {label}
@@ -242,7 +246,7 @@ function TimeGroup({
         {multiple ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`${rangeLabel}，${entries.length} 条记录`}
+            accessibilityLabel={`${rangeLabel}，${count} 条记录`}
             accessibilityState={{ expanded }}
             onPress={() => setExpanded(value => !value)}
             style={styles.hourButton}
@@ -264,18 +268,25 @@ function TimeGroup({
               event={event}
               isLast={!continues && index === entries.length - 1}
             >
-              {renderRecord(
+              {supplements.has(event.id) ? (
+                <Card tone="cream" style={styles.feedGroup}>
+                  <Words size={12} strong color={theme.amber}>同一顿喂养</Words>
+                  {[event, ...supplements.get(event.id)!].map(item => (
+                    <View key={item.id}>
+                      {renderRecord(item, timelineTime(item, date))}
+                    </View>
+                  ))}
+                </Card>
+              ) : renderRecord(
                 event,
-                event.minute === undefined
-                  ? undefined
-                  : timelineTime(event, date),
+                event.minute === undefined ? undefined : timelineTime(event, date),
               )}
             </TimelineRow>
           ))
         ) : (
           <View style={[styles.folded, { backgroundColor: theme.surfaceSoft }]}>
             <Words muted size={13}>
-              {entries.length} 条记录
+              {count} 条记录
             </Words>
           </View>
         )}
@@ -326,6 +337,19 @@ export function Timeline({
               (second.date < date ? 0 : second.minute ?? 1440),
           );
         const hours = new Map<number, CareEvent[]>();
+        const feeds = new Map(entries.map(event => [event.id, event]));
+        const supplements = new Map<string, CareEvent[]>();
+        const attached = new Set<string>();
+        for (const entry of entries) {
+          const feedId = entry.supplement?.feedId;
+          const feed = feedId ? feeds.get(feedId) : undefined;
+          if (!feed || feed.supplement || feed.babyId !== entry.babyId ||
+            feed.date !== entry.date || feed.id === entry.id) continue;
+          const linked = supplements.get(feed.id) ?? [];
+          linked.push(entry);
+          supplements.set(feed.id, linked);
+          attached.add(entry.id);
+        }
         for (const entry of entries) {
           const hour =
             entry.date < date
@@ -373,6 +397,8 @@ export function Timeline({
               gapStart = Math.max(gapStart, end);
             }
           }
+          const shown = matching.filter(event => !attached.has(event.id));
+          if (!shown.length) return;
           const nextHour = groups[index + 1]?.[0];
           blocks.push(
             <TimeGroup
@@ -380,7 +406,8 @@ export function Timeline({
               label={formatMinute(hour * 60)}
               rangeLabel={hourLabel(hour)}
               date={date}
-              entries={matching}
+              entries={shown}
+              supplements={supplements}
               continues={
                 nextHour !== undefined && (!canAdd || nextHour <= gapStart)
               }
@@ -404,6 +431,7 @@ export function Timeline({
                 item =>
                   item.date === date &&
                   item.minute === undefined &&
+                  !attached.has(item.id) &&
                   timelineTime(item, date) === label,
               );
               return matching.length ? (
@@ -412,6 +440,7 @@ export function Timeline({
                   label={label}
                   date={date}
                   entries={matching}
+                  supplements={supplements}
                   renderRecord={renderRecord}
                 />
               ) : null;
@@ -523,6 +552,7 @@ const styles = StyleSheet.create({
   },
   gapLine: { flex: 1, borderTopWidth: 1, borderStyle: 'dashed' },
   date: { paddingVertical: 10 },
+  feedGroup: { gap: 6, padding: 8 },
   hourButton: { minHeight: 44, alignItems: 'flex-end', gap: 3 },
   folded: {
     minHeight: 44,

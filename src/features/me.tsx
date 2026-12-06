@@ -1,4 +1,4 @@
-import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Image, Pressable, StyleSheet, Switch, Text, useWindowDimensions, View } from 'react-native';
 import {
   ageLabel,
   dateKey,
@@ -52,6 +52,8 @@ export function MeView({
   onOpenPerKindPrecision,
   onOpenData,
   onOpenVersion,
+  supplementEnabled,
+  onToggleSupplement,
   familyDiagnosticsEnabled,
   onTapVersionNumber,
   onFamilyDiagnosticsLayout,
@@ -84,6 +86,8 @@ export function MeView({
   onOpenPerKindPrecision: () => void;
   onOpenData: () => void;
   onOpenVersion: () => void;
+  supplementEnabled?: boolean;
+  onToggleSupplement?: (enabled: boolean) => void;
   familyDiagnosticsEnabled: boolean;
   onTapVersionNumber: () => void;
   onFamilyDiagnosticsLayout: () => void;
@@ -666,7 +670,21 @@ export function MeView({
       </Pressable>
 
       <Card style={styles.settingsListCard}>
-        <View style={[settingsRow, styles.settingsFirstRow]}>
+        {onToggleSupplement && (
+          <View style={[settingsRow, styles.settingsFirstRow]}>
+            <View style={layout.grow}>
+              <Words strong size={14.5}>本机补奶提醒</Words>
+              <Words muted size={11.5}>仅控制这台手机的通知和闹钟</Words>
+            </View>
+            <Switch
+              accessibilityLabel="本机补奶提醒"
+              value={supplementEnabled}
+              onValueChange={onToggleSupplement}
+              trackColor={{ false: theme.line, true: theme.green }}
+            />
+          </View>
+        )}
+        <View style={[settingsRow, !onToggleSupplement && styles.settingsFirstRow]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="按类别设置时间精度"
