@@ -68,3 +68,7 @@ cd android
 ```
 
 安装包位于 `android/app/build/outputs/apk/release/GroWithYou-<版本>.apk`。在 `android/gradle.properties` 设置 `gwyVersionName` 和 `gwyVersionCode`，每次发布时递增 `gwyVersionCode`，并更新 npm 包版本。验收后为源码添加对应的 Git 标签，例如 `v1.0.0`。
+
+## 友情链接
+
+- [LINUX DO - 新的理想型社区](https://linux.do/)
