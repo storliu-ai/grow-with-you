@@ -6,12 +6,17 @@
 
 ## 界面与交互
 
-以下为 Android 1.0.3 的实际界面，使用虚构档案和演示记录。点击截图可查看大图。
+以下截图来自 Android 1.0.12，使用虚构宝宝档案和演示记录。点击截图可查看大图。
 
 | 今日照护 | 快速记喂养 |
 | :---: | :---: |
 | <a href="docs/screenshots/home.jpg"><img src="docs/screenshots/home.jpg" width="220" alt="首页显示宝宝待办、今日奶量、睡眠和尿布信息"></a> | <a href="docs/screenshots/feeding.jpg"><img src="docs/screenshots/feeding.jpg" width="220" alt="喂养面板显示奶量刻度、快捷选项和保存按钮"></a> |
 | 首页汇总当天照护，底部可快速记录。 | 点选常用奶量，也可拖动刻度或输入精确数值。 |
+
+| 补奶提醒 | 宝宝待办 |
+| :---: | :---: |
+| <a href="docs/screenshots/supplement.jpg"><img src="docs/screenshots/supplement.jpg" width="220" alt="喂养面板展开补奶提醒，可调整间隔并选择通知提醒或闹钟"></a> | <a href="docs/screenshots/reminders.jpg"><img src="docs/screenshots/reminders.jpg" width="220" alt="宝宝待办列表显示到期时间和标为完成按钮"></a> |
+| 记录喂养时可设置补奶提醒，滑动选择间隔，按需选择通知或闹钟。 | 首页预览待办，进入列表查看全部事项并标为完成。 |
 
 | 家庭组同步 | 夜间睡眠计时 |
 | :---: | :---: |
@@ -47,10 +52,10 @@ APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。该参数将 JS
 
 ## 模拟器邀请真机
 
-Android 模拟器的虚拟 Wi-Fi 地址只能在虚拟网络内访问。模拟器作为邀请人时，在 Mac 上开启临时转发，把命令中的地址和网段替换为实际 Wi-Fi 配置。
+Android 模拟器的虚拟 Wi-Fi 地址只能在虚拟网络内访问。模拟器作为邀请人时，在 Mac 上开启临时转发，将两个参数分别替换为 Mac 的局域网 IP 和真机所在的 Wi-Fi 网段。
 
 ```sh
-python3 android/scripts/family-emulator-relay.py 192.168.2.244 192.168.2.0/24
+python3 android/scripts/family-emulator-relay.py "MAC_LAN_IP" "WIFI_CIDR"
 ```
 
 在模拟器里重新打开「邀请家人」，复制邀请或扫码。App 校验转发后的设备证书，再把 Mac 的局域网地址写入邀请。保持模拟器 App 和转发开启即可测试。转发默认运行 10 分钟，退出时会恢复模拟器上的原设置。
